@@ -19,11 +19,10 @@ pluginManagement {
 
 plugins {
     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
-    // pinned to AGP 8.x: veilid's plugin uses rust-android-gradle 0.9.6, which
-    // relies on a gradle api removed in gradle 9 (paired with AGP 9). AGP 8.9.1
-    // runs on gradle 8.11.1 (see gradle-wrapper.properties), where it still
-    // exists. 8.9.1 is the floor for mobile_scanner's camerax 1.6.x.
-    id("com.android.application") version "8.9.1" apply false
+    // AGP 8.x, the version veilid's own plugin builds with: AGP 9 reads only its
+    // new DSL, which the flutter gradle plugin does not yet support. flutter
+    // needs gradle >= 8.14 (see gradle-wrapper.properties) and AGP >= 8.11.1.
+    id("com.android.application") version "8.13.2" apply false
     id("org.jetbrains.kotlin.android") version "2.3.20" apply false
 }
 

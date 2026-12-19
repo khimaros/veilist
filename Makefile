@@ -10,10 +10,10 @@ BUILD_TARGET ?= web
 
 .DEFAULT_GOAL := build
 
-.PHONY: build build-apk build-linux build-web run analyze fmt fmt-check test \
-	test-e2e precommit wasm deps clean android-e2e-setup test-ui-e2e \
-	test-ui-e2e-two test-release-smoke test-compliance install-linux \
-	test-linux-desktop
+.PHONY: build build-apk build-linux build-web run analyze fmt fmt-check lint \
+	test test-e2e test-release-workflow bump precommit wasm deps clean \
+	clean-intermediates android-e2e-setup test-ui-e2e test-ui-e2e-two \
+	test-release-smoke test-compliance install-linux test-linux-desktop
 
 build: deps
 	$(FLUTTER) build $(BUILD_TARGET)
@@ -44,11 +44,6 @@ run: deps
 
 deps:
 	$(FLUTTER) pub get
-	# rewrite the veilid linux plugin cmake for external consumption (see
-	# scripts/patch_veilid_linux.sh); pub get restores it, so re-run every time.
-	bash scripts/patch_veilid_linux.sh
-	# let veilid attach on ipv6-only mobile data (see scripts/patch_veilid_ipv6.sh).
-	bash scripts/patch_veilid_ipv6.sh
 	# let sparse inspect_dht_record calls reach DoneEarly on unwritten subkeys.
 	bash scripts/patch_veilid_inspect.sh
 
@@ -60,6 +55,8 @@ fmt:
 
 fmt-check:
 	$(DART) format --output=none --set-exit-if-changed lib test
+
+lint: fmt-check analyze
 
 test:
 	$(FLUTTER) test
@@ -74,7 +71,18 @@ test:
 test-e2e: deps
 	test/scripts/matrix_run.sh android
 
-precommit: fmt-check analyze test
+# bump pubspec.yaml version (file-only, no git mutations). defaults to minor;
+# pass LEVEL=patch|minor|major, VERSION=X.Y.Z, and/or BUILD=M to override.
+LEVEL ?= minor
+bump:
+	python3 scripts/bump.py --level "$(LEVEL)" \
+		$(if $(VERSION),--version "$(VERSION)") \
+		$(if $(BUILD),--build "$(BUILD)")
+
+test-release-workflow:
+	python3 test/release_workflow_test.py
+
+precommit: lint test test-release-workflow
 
 # build the veilid wasm blob and stage it under web/wasm/ for the web build.
 wasm: deps
@@ -120,5 +128,13 @@ test-compliance: deps
 test-linux-desktop:
 	test/scripts/desktop_e2e_run.sh
 
-clean:
+# remove heavy build intermediates while keeping final build outputs (e.g. build/web).
+clean-intermediates:
+	rm -rf .dart_tool android/build coverage \
+		build/native_assets build/wasm-target build/test_cache \
+		build/unit_test_assets
+	find test scripts -type d \( -name __pycache__ -o -name .pytest_cache \) -exec rm -rf {} +
+
+clean: clean-intermediates
 	$(FLUTTER) clean
+	rm -rf dist

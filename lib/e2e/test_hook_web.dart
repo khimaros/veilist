@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
@@ -141,11 +142,14 @@ void installTestHook(ListRepository repo) {
   })().toJS;
 
   // toggle foreground sync, to simulate the app being backgrounded (off) versus
-  // sitting on the listing (on).
+  // sitting on the listing (on). the start is not awaited, as in main.dart: its
+  // pass waits for every open list to close, and this hook keeps lists open.
   JSPromise<JSString> setForeground(JSBoolean foreground) => (() async {
-    await (foreground.toDart
-        ? repo.startForegroundSync()
-        : repo.stopForegroundSync());
+    if (foreground.toDart) {
+      unawaited(repo.startForegroundSync());
+    } else {
+      await repo.stopForegroundSync();
+    }
     return 'ok'.toJS;
   })().toJS;
 

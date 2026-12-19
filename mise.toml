@@ -2,7 +2,7 @@
 # flutter drives the android/linux/web builds; dart ships inside it. pin the
 # bare version (no "-stable" suffix): newer mise appends the channel itself, so a
 # suffixed version yields a doubled "-stable-stable" download url that 404s.
-flutter = "3.44.6"
+flutter = "3.47.9"
 # rust builds the veilid native library (ffi) and the wasm blob for web.
 rust = "1.97.0"
 # android sdk + jdk for the android build and the emulator e2e. the emulator

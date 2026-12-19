@@ -36,6 +36,7 @@ class _FakeRoutingContext implements VeilidRoutingContext {
   Future<DHTRecordDescriptor> openDHTRecord(
     RecordKey key, {
     KeyPair? writer,
+    OpenDHTRecordOptions? options,
   }) async {
     if (failOpenWithTryAgain) {
       throw const VeilidAPIExceptionTryAgain('offline');

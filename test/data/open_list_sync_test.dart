@@ -466,11 +466,9 @@ void main() {
       await settle();
       await settle();
 
-      expect(
-        open.items.map((i) => i.text),
-        ['from peer'],
-        reason: 'becoming ready must resync changes missed while closed',
-      );
+      expect(open.items.map((i) => i.text), [
+        'from peer',
+      ], reason: 'becoming ready must resync changes missed while closed');
       open.dispose();
     },
   );
@@ -504,11 +502,9 @@ void main() {
       unawaited(open.open());
       async.flushMicrotasks();
 
-      expect(
-        open.items.map((i) => i.text),
-        ['from member 0'],
-        reason: 'only part of the record has been read so far',
-      );
+      expect(open.items.map((i) => i.text), [
+        'from member 0',
+      ], reason: 'only part of the record has been read so far');
       expect(
         open.syncStatus,
         isNot(SyncStatus.synced),
@@ -934,19 +930,15 @@ void main() {
         Contribution()..addItem('x', 'world', const LogicalTs(2, 0)),
       );
       async.elapse(const Duration(seconds: 2));
-      expect(
-        open.items.map((i) => i.text),
-        ['hello'],
-        reason: 'the dropped notification leaves the view momentarily stale',
-      );
+      expect(open.items.map((i) => i.text), [
+        'hello',
+      ], reason: 'the dropped notification leaves the view momentarily stale');
 
       // the background reconcile must catch it within a few ticks.
       async.elapse(const Duration(seconds: 15));
-      expect(
-        open.items.map((i) => i.text),
-        ['world'],
-        reason: 'reconcile pulls in a change the watch dropped',
-      );
+      expect(open.items.map((i) => i.text), [
+        'world',
+      ], reason: 'reconcile pulls in a change the watch dropped');
       open.dispose();
     });
   });

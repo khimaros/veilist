@@ -21,8 +21,9 @@ export CARGO_TARGET_DIR="$ROOT/build/wasm-target"
 
 # the pub cache keeps one checkout per ref ever resolved, so name the one the
 # lockfile points at: a blob from a stale checkout would not match the bindings.
-VEILID_REF="$(awk '/^  veilid:/ { v = 1 } v && /resolved-ref:/ { print $2; exit }' \
-  "$ROOT/pubspec.lock")"
+# newer pub quotes the hash, older pub did not.
+VEILID_REF="$(awk '/^  veilid:/ { v = 1 }
+  v && /resolved-ref:/ { gsub(/"/, "", $2); print $2; exit }' "$ROOT/pubspec.lock")"
 VEILID_SRC="$HOME/.pub-cache/git/veilid-$VEILID_REF"
 if [ -z "$VEILID_REF" ] || [ ! -d "$VEILID_SRC" ]; then
   echo "veilid source not found in pub cache; run 'flutter pub get' first" >&2

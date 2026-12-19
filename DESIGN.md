@@ -204,33 +204,22 @@ app removes it once it paints.
 
 ## native builds (android/linux)
 
-the veilid rust core is cross-compiled into the app during the flutter build:
-android drives cargo through the rust-android gradle plugin, linux through
-corrosion in the plugin's `linux/rust.cmake`. that cmake locates the crate by
-walking up to the veilid monorepo root (`git rev-parse`), which only works when
-the plugin is built inside a veilid checkout. consumed as an external pub/git
-dependency the path is wrong, and in ci a "dubious ownership" git refusal makes
-the empty result abort cmake. veilid ships no supported path for external linux
-desktop builds (the same code is on veilid main), so `make deps` (and the ci
-linux job) run `scripts/patch_veilid_linux.sh` after every `flutter pub get` to
-point corrosion at the plugin's own bundled crate. android is unaffected (a
-different build path), as is web (the wasm blob).
+the veilid rust core is compiled from source into the app during the flutter
+build, by the plugin's dart build hook (`hook/build.dart`, through
+`native_toolchain_rust`), for android and linux alike; web uses the wasm blob.
+the hook can bundle a prebuilt library instead, but only for windows and only
+when the environment names one with its sha-256, so our builds always compile
+the patched source below.
 
-a second patch, `scripts/patch_veilid_ipv6.sh`, changes veilid's behavior and
-applies to every native build (`make deps`, both ci jobs). veilid 0.5.7 starts
-its PublicInternet routing domain only for an address family whose default route
-names a gateway. an ipv6-only mobile carrier running 464xlat (t-mobile us) has
-neither: the cellular link is point-to-point, so the ipv6 default route has no
-gateway, and veilid ignores the clat interface that holds the ipv4 one. network
-startup then fails once a second forever with "PublicInternet routing domain can
-not be started because neither IPV4 nor IPV6 are enabled" and the node never
-leaves `detached`. veilid main already treats a unicast-global ipv6 address as
-enough; the patch applies that one-line change to the pinned tag and fails
-loudly once the tag no longer contains the line, which is the cue to delete it.
-a rebuilder (f-droid) has to run the same script to reproduce a release.
+veilid 0.5.8 needs neither of the patches 0.5.7 did: its linux plugin no longer
+locates its crate through the monorepo root, and it starts the PublicInternet
+routing domain on an ipv6-only 464xlat carrier (t-mobile us), whose ipv6
+default route names no gateway.
 
-a third patch, `scripts/patch_veilid_inspect.sh`, applies to native builds and
-to `scripts/build_wasm.sh`. in veilid 0.5.7 `inspect_dht_record` seeds
+one patch remains, `scripts/patch_veilid_inspect.sh`, applied after every
+`flutter pub get` (`make deps`, both ci jobs) and by `scripts/build_wasm.sh`. a
+rebuilder (f-droid) has to run it too to reproduce a release. in veilid
+`inspect_dht_record` seeds
 `consensus_nodes` with the first peer even when a subkey is unwritten
 (`ValueSeqNum::NONE`), then skips every later peer on `if answer_seq.is_some()`
 in `inspect_record.rs`. any sparse record with unwritten member slots therefore
@@ -248,6 +237,14 @@ fanout before it treats the slot as empty (R16), in the background so the view
 does not wait on it. the script fails loudly if a future veilid release changes
 that anchor.
 
+`VeilidService.startup` adds our own bootstrap node, veilid.tech (a
+`veilid-server` with direct bootstrap on), to veilid's default list, so a
+veilid.net bootstrap outage does not strand the app. it publishes no TXT record,
+so native builds dial it as `tcp://veilid.tech:5150` and web as
+`ws://veilid.tech:5150/ws`, the only forms each can reach directly. it serves the
+foundation-signed records it bootstrapped from, so it adds a route onto the
+network rather than a new trust root (`veilistBootstraps`).
+
 `VeilidService.startup` also opens its shared routing context via
 `safeRoutingContext(stability: Stability.lowLatency, sequencing: Sequencing.preferUnordered)`,
 which keeps full sender safety routing (R8) while preferring low-rtt UDP relays
@@ -264,10 +261,9 @@ found, whether it was complete, how long it took), `VEILIST_WRITE` and
 `VEILIST_APP_ID_SUFFIX=.diag` in the environment builds that apk under a second
 application id so it installs beside a release whose signing key it lacks.
 
-the android toolchain is pinned to AGP 8.9.1 + gradle 8.11.1: rust-android-gradle
-0.9.6 (which veilid's plugin uses) relies on a gradle api that gradle 9 removed,
-so the whole 9.x line is out, while the camerax the scanner pulls in refuses to
-build below AGP 8.9.1 - the pin is the narrow band that satisfies both.
+the android toolchain is pinned to AGP 8.13.2 + gradle 8.14.3: flutter needs at
+least AGP 8.11.1 and gradle 8.14, veilid's plugin builds with AGP 8.13.2, and AGP
+9 reads only a new DSL that the flutter gradle plugin cannot apply to yet.
 
 release apks are signed with a persistent key (from `android/key.properties` or
 `VEILIST_KEYSTORE*` in ci) rather than the debug key, and the app's version comes

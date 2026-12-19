@@ -27,6 +27,22 @@ const VeilidConfigLogLevel _apiLogLevel = _verbose
     ? VeilidConfigLogLevel.debug
     : VeilidConfigLogLevel.info;
 
+// our own bootstrap node, alongside veilid's defaults so the app has a second
+// way onto the network. it serves the records it learned from veilid.net, so
+// this adds a route in, not trust: clients still check the foundation's
+// signatures. it publishes no TXT record, so it is asked directly by url.
+const String _kOwnBootstrapHost = 'veilid.tech';
+const int _kOwnBootstrapPort = 5150;
+
+/// [defaults] plus our own bootstrap, in the form this platform can dial: a
+/// browser can neither resolve TXT nor open raw tcp/udp, so web goes over ws.
+List<String> veilistBootstraps(List<String> defaults, {required bool web}) {
+  final own = web
+      ? 'ws://$_kOwnBootstrapHost:$_kOwnBootstrapPort/ws'
+      : 'tcp://$_kOwnBootstrapHost:$_kOwnBootstrapPort';
+  return [...defaults, if (!defaults.contains(own)) own];
+}
+
 /// lifecycle phases surfaced to the ui.
 enum VeilidPhase { stopped, starting, attaching, ready, error }
 
@@ -132,6 +148,14 @@ class VeilidService extends ChangeNotifier {
       config = config.copyWith(
         protectedStore: config.protectedStore.copyWith(
           allowInsecureFallback: true,
+        ),
+        network: config.network.copyWith(
+          routingTable: config.network.routingTable.copyWith(
+            bootstrap: veilistBootstraps(
+              config.network.routingTable.bootstrap,
+              web: kIsWeb,
+            ),
+          ),
         ),
       );
       if (_ipv4Only) {

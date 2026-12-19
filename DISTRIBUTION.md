@@ -79,11 +79,13 @@ cannot tolerate. ci only checks that the tag matches the pubspec version.
 
 ## release flow
 
-1. bump `version:` in `pubspec.yaml` and add
+1. run `make bump` (file-only; defaults to minor, or pass `LEVEL=`/`VERSION=`/`BUILD=`)
+   to update `version:` in `pubspec.yaml`, and add
    `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`.
 2. commit, then tag `vX.Y.Z` and push the tag.
 3. `.github/workflows/release.yml` builds the arm64 apk (signed) and the linux
-   x64 tarball, and attaches both to a github release named after the tag.
+   x64 tarball, and attaches both with `SHA256SUMS` to a github release named
+   after the tag.
 
 the apk asset must be built from a clean tree at the tagged commit - both stores
 fetch it from the release, and f-droid rebuilds that exact commit.
@@ -133,13 +135,11 @@ what our build already does right:
 
 what still has to be worked out before submitting:
 
-- the veilid source patches. `scripts/patch_veilid_ipv6.sh` and
-  `scripts/patch_veilid_inspect.sh` edit the pinned checkout after
-  `flutter pub get`, so the recipe has to run them too or its native library
-  will differ from ours (and will fail to attach on mobile data or stall on
-  sparse record inspects).
-- the rust native library. veilid's core is cross-compiled by cargo during the
-  gradle build; rust embeds absolute build paths, so the recipe likely needs
+- the veilid source patch. `scripts/patch_veilid_inspect.sh` edits the pinned
+  checkout after `flutter pub get`, so the recipe has to run it too or its
+  native library will differ from ours (and stall on sparse record inspects).
+- the rust native library. veilid's core is compiled by cargo from the plugin's
+  dart build hook; rust embeds absolute build paths, so the recipe likely needs
   `--remap-path-prefix` (or an equivalent) to make two machines agree.
 - the flutter engine and `libapp.so`: aot snapshots must come out identical from
   the same pinned flutter revision, which is worth verifying by rebuilding the

@@ -23,7 +23,8 @@ make analyze    # static analysis
 make fmt        # format dart sources
 make test       # dart unit + widget tests
 make test-e2e   # python end-to-end tests
-make precommit  # format check + analyze + unit tests; run before committing
+make bump       # bump pubspec.yaml version (file-only, defaults to LEVEL=minor)
+make precommit  # format check + analyze + unit + release workflow tests
 make wasm       # build the veilid wasm blob into web/wasm/
 make install-linux  # register the built linux bundle with the desktop
 make clean
@@ -136,8 +137,7 @@ both ways over the live dht, so each hop crosses a device boundary.
 the android native veilid library is compiled during the build; that needs the
 android rust targets (`rustup target add aarch64-linux-android
 x86_64-linux-android ...`) and `ANDROID_HOME` set (veilid-core's build.rs reads
-it). the toolchain is pinned to AGP 8.7 + gradle 8.9 because veilid's android
-plugin (rust-android-gradle 0.9.6) predates gradle 9.
+it). the toolchain is pinned to AGP 8.13.2 + gradle 8.14.3 (see DESIGN.md).
 
 the run builds each role with `--dart-define=VEILIST_IPV4_ONLY=true`. without
 it, veilid misreads the emulator's slirp site-local ipv6 (`fec0::`) as a global
@@ -191,11 +191,13 @@ gesture on web) reports skip, not fail.
 
 ## releases
 
-bump `version:` in `pubspec.yaml`, add a changelog entry under
+run `make bump` (defaults to minor; accepts `LEVEL=patch|minor|major`,
+`VERSION=X.Y.Z`, and `BUILD=M`) to bump `version:` in `pubspec.yaml`, add a
+changelog entry under
 `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`, then push a
 `vX.Y.Z` tag. `.github/workflows/release.yml` builds the android arm64 apk
 (signed with the project's release key, from repository secrets) and the linux
-x86_64 binary, and attaches both to a github release.
+x86_64 binary, and attaches both with `SHA256SUMS` to a github release.
 
 the workflow injects no version of its own - it only checks that the tag matches
 the pubspec - so a rebuild of a tag from clean source produces the same artifact.
@@ -206,14 +208,11 @@ the linux tarball is the flutter bundle as-is, so it carries the desktop entry,
 the icon theme, and the `install.sh` that registers them with the shell.
 
 note: the linux job builds on ubuntu (glibc) to match flutter's prebuilt linux
-engine, which is glibc-linked; the binary needs a comparable glibc at runtime. it
-also runs `scripts/patch_veilid_linux.sh` after `pub get`, since veilid's linux
-plugin cmake assumes an in-monorepo build (see DESIGN.md "native builds"). both
-jobs run `scripts/patch_veilid_ipv6.sh` (without which veilid cannot attach on
-ipv6-only mobile data) and `scripts/patch_veilid_inspect.sh` (without which
-sparse `inspect_dht_record` calls wait out the full 20-peer fanout); `make deps`
-applies all three locally, and `scripts/build_wasm.sh` applies the inspect patch
-before compiling the web wasm blob.
+engine, which is glibc-linked; the binary needs a comparable glibc at runtime.
+both jobs run `scripts/patch_veilid_inspect.sh` after `pub get` (without it,
+sparse `inspect_dht_record` calls wait out the full 20-peer fanout; see
+DESIGN.md "native builds"); `make deps` applies it locally, and
+`scripts/build_wasm.sh` applies it before compiling the web wasm blob.
 
 ## style
 
