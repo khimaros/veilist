@@ -18,7 +18,11 @@ void main() {
 
   test('app-scheme link round-trips', () => expectRoundTrip(link.toAppUri()));
 
-  test('web fragment link round-trips', () => expectRoundTrip(link.toWebUri()));
+  test('web fragment link round-trips over https', () {
+    final uri = link.toWebUri();
+    expect(uri.scheme, 'https');
+    expectRoundTrip(uri);
+  });
 
   test('the record key survives url encoding of its colons', () {
     // a VLD0: key contains a colon that must not corrupt the path/fragment.

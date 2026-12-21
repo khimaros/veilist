@@ -34,13 +34,25 @@ const VeilidConfigLogLevel _apiLogLevel = _verbose
 const String _kOwnBootstrapHost = 'veilid.tech';
 const int _kOwnBootstrapPort = 5150;
 
-/// [defaults] plus our own bootstrap, in the form this platform can dial: a
-/// browser can neither resolve TXT nor open raw tcp/udp, so web goes over ws.
-List<String> veilistBootstraps(List<String> defaults, {required bool web}) {
-  final own = web
-      ? 'ws://$_kOwnBootstrapHost:$_kOwnBootstrapPort/ws'
-      : 'tcp://$_kOwnBootstrapHost:$_kOwnBootstrapPort';
-  return [...defaults, if (!defaults.contains(own)) own];
+/// [defaults] plus our own bootstrap in the form this platform can dial.
+/// veilid v0.6+ expands a bare hostname over `bootstrap_protocols` (WSS +
+/// WebTransport on port 5150). on https pages browsers refuse clear `ws://` as
+/// mixed content, so omit it there; native also adds direct `tcp://`.
+List<String> veilistBootstraps(
+  List<String> defaults, {
+  required bool web,
+  bool https = false,
+}) {
+  final extras = <String>[
+    _kOwnBootstrapHost,
+    if (!web) 'tcp://$_kOwnBootstrapHost:$_kOwnBootstrapPort',
+    if (web && !https) 'ws://$_kOwnBootstrapHost:$_kOwnBootstrapPort/ws',
+  ];
+  return [
+    ...defaults,
+    for (final entry in extras)
+      if (!defaults.contains(entry)) entry,
+  ];
 }
 
 /// lifecycle phases surfaced to the ui.
@@ -154,6 +166,7 @@ class VeilidService extends ChangeNotifier {
             bootstrap: veilistBootstraps(
               config.network.routingTable.bootstrap,
               web: kIsWeb,
+              https: kIsWeb && Uri.base.scheme == 'https',
             ),
           ),
         ),

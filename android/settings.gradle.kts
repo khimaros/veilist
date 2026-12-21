@@ -19,11 +19,10 @@ pluginManagement {
 
 plugins {
     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
-    // AGP 8.x, the version veilid's own plugin builds with: AGP 9 reads only its
-    // new DSL, which the flutter gradle plugin does not yet support. flutter
-    // needs gradle >= 8.14 (see gradle-wrapper.properties) and AGP >= 8.11.1.
-    id("com.android.application") version "8.13.2" apply false
-    id("org.jetbrains.kotlin.android") version "2.3.20" apply false
+    // flutter 3.50.3 defaults (with android.newDsl=false + android.builtInKotlin=false
+    // in gradle.properties): gradle 9.5.0, AGP 9.3.1, kotlin 2.4.20.
+    id("com.android.application") version "9.3.1" apply false
+    id("org.jetbrains.kotlin.android") version "2.4.20" apply false
 }
 
 include(":app")

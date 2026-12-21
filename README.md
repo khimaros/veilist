@@ -1,102 +1,89 @@
-# veilist
+# <img src="docs/media/icon.svg" alt="" width="40"> veilist
 
-simple, private list sharing over the [veilid](https://veilid.com) network.
+simple, private list sharing over the [Veilid](https://veilid.com) peer-to-peer network.
 
-make a list, share it with a link, and everyone with the link edits it
-together. list contents travel only over veilid - no server ever sees them.
-open a link on a phone with the app and it opens in the app; open it anywhere
-else and it opens in a web page that runs veilid right in the browser.
+![veilist dark OLED collaborative checklist](docs/media/hero.png)
 
-## status
+status: active | tags: p2p, web, android
 
-early development. see [ROADMAP.md](ROADMAP.md) for what works and what is
-next, and [REQUIREMENTS.md](REQUIREMENTS.md) for the product requirements.
+shared checklists usually require everyone to sign up for the same cloud service and hand list contents to a central server. veilist stores each list in a Veilid DHT record and opens from a link or QR code on Android, Linux, or any browser -- edits save locally first and sync peer-to-peer once connected.
 
-## what it does
+## features
 
-- keep a list of every list you have made or opened from someone else
-- open, share, or delete any list from the listing page
-- check items off - tapping the checkbox marks an item complete, and tapping it
-  again re-opens it
-- press and hold an item to pick another state: active or blocked (the rest of
-  the notation - obsolete, undecided, deferred - comes later)
-- join a list by scanning its qr code with the camera, instead of pasting the
-  link (android and ios; in a browser wherever the page is served over https)
-- collaborate: anyone you share with can edit, and edits are attributable to
-  the person who made them
-- opening a shared link shows a loading screen and goes straight into the list,
-  instead of flashing the listing first
-- a list you open from someone else stays read-only ("syncing") until its first
-  data arrives, showing which step it is on (connecting, locating the list,
-  checking member slots, or fetching `k of n` member updates) so you never edit
-  an empty copy that the real list overwrites; once it has synced, it re-opens
-  instantly and is editable while it refreshes
-- every list stays current while the app is open, even the ones you have not
-  opened, so the roster reflects what others have changed. they all catch up at
-  once rather than one after another, so picking the app up on a second device
-  does not wait through the whole roster
-- a list someone else has changed since you last looked at it is marked on the
-  listing, so you can see what moved without opening every list
-- a list someone shared with you is editable with no connection, even if you
-  have never added anything to it yourself - the edit is yours straight away and
-  goes out when you are back
-- your own edits are kept on your device as well as in the shared list, so a
-  list nobody has touched for a while - one the network has stopped holding on
-  to - comes back with your items intact rather than empty
-- a list nobody edits is refreshed on the network in the background while the
-  app is open, so it stays reachable to everyone you shared it with
-- hide or show completed items from the list's app bar
-- adding an item scrolls the list down to it, so a list longer than the screen
-  does not swallow what you just typed - it stays in view with the keyboard up,
-  ready for the next one
+- **server-free sync**: list data travels peer-to-peer over the Veilid DHT; the browser build runs a full Veilid node in WASM.
+- **share by link or QR code**: share any list as a deep link or QR code; phones with the app open it natively, and other devices open the browser UI.
+- **offline-first editing**: create, edit, reorder, and delete items offline; your changes stay on-device and merge automatically when connectivity returns.
+- **item states**: tap a checkbox to toggle open (`[ ]`) and complete (`[x]`), or press and hold any row to mark an item active (`[@]`) or blocked (`[!]`).
+- **live roster tracking**: unseen changes from collaborators are marked on the listing and clear when you open the list; hide completed items per session.
+- **cross-platform**: one Flutter codebase for Android, Linux desktop, iOS, and web, defaulting to an OLED dark theme with Material You dynamic accent on Android 12+.
 
-## platforms
+## quick start
 
-android, ios, linux, and web from one codebase. the web build is also the
-in-browser fallback for people who do not have the app installed.
+- **web**: open [khimaros.github.io/veilist](https://khimaros.github.io/veilist/) directly in any desktop or mobile browser.
+- **Android**: add `https://github.com/khimaros/veilist` in [Obtainium](https://obtainium.imranr.dev/) for signed updates, or download `app-arm64-v8a-release.apk` from [GitHub Releases](https://github.com/khimaros/veilist/releases/latest).
+- **Linux desktop**: install the prebuilt bundle with `reap` (or download the tarball and verify `SHA256SUMS` from [GitHub Releases](https://github.com/khimaros/veilist/releases/latest)):
 
-## build and run
-
-toolchains are pinned with [mise](https://mise.jdx.dev). from the repo root:
-
-```
-mise install      # flutter + rust, as pinned in mise.toml
-make              # build the app (alias for `make build`; default target web)
-make run          # run it locally
+```sh
+reap install github.com/khimaros/veilist
+veilist
 ```
 
-the web build runs veilid in the browser via wasm. build the wasm blob once
-(needs the rust toolchain) before the first web build or run:
+for manual downloads, verify checksums against `SHA256SUMS` before installing:
 
-```
-make wasm         # compiles the veilid wasm blob into web/wasm/
-```
-
-on a linux desktop, register the built app with the shell so it appears in the
-launcher with its name and icon rather than as "com.khimaros.veilist" under a
-blank square:
-
-```
-make install-linux   # desktop entry + icons into ~/.local/share
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-it keeps running from the build directory, so leave that where it is. the same
-step is in the release tarball as `install.sh`, and `PREFIX=/usr/local` (with
-the right permissions) installs for everyone instead.
+## usage
 
-## tests
+- tap `+ new list` to create a list; lists stay private on-device until shared.
+- inside a list, tap the share icon to copy a share link or display a QR code; collaborators join by opening the link or tapping the scan/link icons in the top bar.
+- tap a checkbox to toggle `[ ]` / `[x]`, press and hold a row for `[@]` (active) or `[!]` (blocked), drag handles to reorder, and tap the eye icon to hide completed items.
 
+| glyph | state | how to set |
+|---|---|---|
+| `[ ]` | new | default, or tap a completed checkbox |
+| `[x]` | complete | tap checkbox |
+| `[@]` | active | press and hold row |
+| `[!]` | blocked | press and hold row |
+- edits made offline save locally and publish automatically once the Veilid connection indicator reports online.
+- when extracting the Linux release tarball manually instead of using `reap`, run `./install.sh` once inside the bundle to register the desktop entry and icon theme (`PREFIX=/usr/local` installs system-wide).
+
+## architecture
+
+```text
+[Android / Linux / Browser UI]
+              |
+    per-member CRDT doc (local store)
+              |
+    Veilid node (native FFI or browser WASM)
+              |
+    Veilid DHT record (one subkey per collaborator)
 ```
-make test           # dart unit + widget tests (fast, hermetic)
-make test-e2e       # e2e: compliance flows on two android emulators over the real dht
-make test-compliance PLATFORMS=linux  # same flows, faster desktop column (no emulator)
-make test-compliance PLATFORMS=web    # web column (veilid-in-wasm in chrome)
+
+each collaborator writes only to their own subkey inside a shared Veilid DHT record, and every device folds all member subkeys deterministically with a CRDT. your own contributions are persisted locally so an unreachable or expired DHT record never wipes your items.
+
+caveats:
+
+- **initial DHT sync takes seconds**: joining a shared list on a cold node or weak mobile link can take several seconds while Veilid locates peers and fetches member subkeys.
+- **foreground sync only**: veilist runs no background service; offline edits sync the next time the app is open with network access.
+- **DHT retention**: records left untouched by every collaborator for a long stretch can expire from the DHT; opening the app republishes cached local copies.
+- **Linux glibc engine**: the Linux desktop tarball links against Flutter's prebuilt glibc engine and requires a compatible glibc host.
+
+## development
+
+toolchains are pinned in [mise.toml](mise.toml):
+
+```sh
+mise install
+make                # build default target (web; also build-linux, build-apk, build-web)
+make wasm           # compile the Veilid WASM blob into web/wasm/
+make lint           # dart format check and flutter analyze
+make test           # dart unit and widget tests
+make test-e2e       # android two-emulator DHT compliance suite
+make media          # regenerate docs/media/hero.png
+make precommit      # full pre-commit gate (lint, test, workflow, brand/media checks)
+make release        # package local Linux release bundle + SHA256SUMS into dist/
 ```
 
-`make test-e2e` (android) needs a one-time `make android-e2e-setup`. see
-[CONTRIBUTING.md](CONTRIBUTING.md) for the test layers and the emulator setup.
-
-see [CONTRIBUTING.md](CONTRIBUTING.md) for the full developer workflow,
-[DESIGN.md](DESIGN.md) for the architecture, and
-[DISTRIBUTION.md](DISTRIBUTION.md) for releases, app signing, and the f-droid /
-izzyondroid path.
+see [REQUIREMENTS.md](REQUIREMENTS.md), [DESIGN.md](DESIGN.md), [ROADMAP.md](ROADMAP.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [DISTRIBUTION.md](DISTRIBUTION.md).

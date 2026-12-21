@@ -7,7 +7,7 @@
 // and izzyondroid (see DISTRIBUTION.md).
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:qr_code_dart_scan/qr_code_dart_scan.dart';
 
 import '../data/share_link.dart';

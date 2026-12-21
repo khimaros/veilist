@@ -38,12 +38,19 @@ if ! wasm-bindgen --version 2>/dev/null | grep -q "$WBGEN_VERSION"; then
   cargo install wasm-bindgen-cli --version "$WBGEN_VERSION"
 fi
 
-echo "compiling veilid-flutter to wasm (this takes a while) ..."
+echo "compiling veilid-flutter to wasm (profile=size, webtransport enabled) ..."
+# veilid v0.6.0 web-sys WebTransport bindings require web_sys_unstable_apis.
+export RUSTFLAGS="--cfg=web_sys_unstable_apis${RUSTFLAGS:+ $RUSTFLAGS}"
 ( cd "$VEILID_SRC/veilid-flutter" &&
-  cargo build --target wasm32-unknown-unknown --no-default-features \
-    --features=default-wasm -p veilid-flutter )
+  cargo build --target wasm32-unknown-unknown --profile size \
+    --no-default-features --features=default-wasm -p veilid-flutter )
 
 mkdir -p "$OUT"
 wasm-bindgen --out-dir "$OUT" --target web \
-  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/veilid_flutter.wasm"
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/size/veilid_flutter.wasm"
+if command -v wasm-opt >/dev/null 2>&1; then
+  wasm-opt --converge --low-memory-unused --flatten --rereloop -Oz \
+    "$OUT/veilid_flutter_bg.wasm" -o "$OUT/veilid_flutter_bg.wasm.opt"
+  mv "$OUT/veilid_flutter_bg.wasm.opt" "$OUT/veilid_flutter_bg.wasm"
+fi
 echo "wrote veilid wasm blob to $OUT"

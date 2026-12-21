@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <!-- inline background so the page paints dark from the very first parse,
      before any stylesheet or flutter loads - avoids a white flash. -->
-<html style="background-color:#121318">
+<html style="background-color:#09090b">
 <head>
   <!--
     If you are serving your web app in a path other than the root, change the
@@ -30,10 +30,11 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="veilist">
-  <meta name="theme-color" content="#121318">
+  <meta name="theme-color" content="#09090b">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
+  <link rel="icon" type="image/svg+xml" href="favicon.svg"/>
   <link rel="icon" type="image/png" href="favicon.png"/>
 
   <title>veilist</title>
@@ -51,15 +52,15 @@
       align-items: center;
       justify-content: center;
       gap: 18px;
-      background: #121318;
-      color: #e6e6e6;
+      background: #09090b;
+      color: #ececee;
       font-family: system-ui, -apple-system, sans-serif;
     }
     #veilist-splash .spinner {
       width: 56px;
       height: 56px;
       border: 5px solid rgba(255, 255, 255, 0.2);
-      border-top-color: #3584e4;
+      border-top-color: #38bdf8;
       border-radius: 50%;
       animation: veilist-spin 0.9s linear infinite;
     }
@@ -71,7 +72,7 @@
     @keyframes veilist-spin { to { transform: rotate(360deg); } }
   </style>
 </head>
-<body style="background-color:#121318">
+<body style="background-color:#09090b">
   <!-- splash covers engine init and the veilid wasm download (the slow part),
        then the flutter app removes it once it paints. -->
   <div id="veilist-splash">

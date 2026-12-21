@@ -18,10 +18,13 @@ const String _qWriter = 'w';
 const String _qMember = 'm';
 
 /// production web-fallback base url. the payload rides in the url fragment, so
-/// any host serving the web build resolves it client-side. http (not https):
-/// veilid's wasm client dials bootstrap nodes over ws://, and an https page
-/// cannot open insecure ws:// connections (mixed content).
-const String kWebBaseUrl = 'http://veilid.tech/list';
+/// any host serving the web build resolves it client-side. veilid v0.6+ dials
+/// peers from https pages over WebTransport + WSS; override at build time with
+/// `--dart-define=VEILIST_WEB_BASE_URL=...`.
+const String kWebBaseUrl = String.fromEnvironment(
+  'VEILIST_WEB_BASE_URL',
+  defaultValue: 'https://veilid.tech/list',
+);
 
 class ShareLink {
   const ShareLink({

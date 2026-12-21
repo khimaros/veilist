@@ -2,7 +2,7 @@
 // per-list open, share, and delete (R6). also shows the veilid connection
 // state and lets the user join a list by scanning or pasting a share link.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 

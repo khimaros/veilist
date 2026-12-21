@@ -140,8 +140,9 @@ browser cannot stream camera frames to dart, so web scans a still the user
 captures while native decodes the live preview. the affordance appears only
 where a camera exists (android/ios/web); a refused or absent camera - including
 a page served over plain http, where the browser withholds it - lands on the "no
-camera available" state, with pasting still open. the production web deployment
-is http (see share links, below), so scanning there needs an https origin.
+camera available" state, with pasting still open. serving over https (via
+veilid's WebTransport + WSS browser transports) unlocks camera scanning in the
+web fallback too.
 
 opening a launch link shows a loading screen rather than the listing: `main`
 resolves the link (`LinkHandler.initialLink`) before starting the node, covers
@@ -211,11 +212,6 @@ the hook can bundle a prebuilt library instead, but only for windows and only
 when the environment names one with its sha-256, so our builds always compile
 the patched source below.
 
-veilid 0.5.8 needs neither of the patches 0.5.7 did: its linux plugin no longer
-locates its crate through the monorepo root, and it starts the PublicInternet
-routing domain on an ipv6-only 464xlat carrier (t-mobile us), whose ipv6
-default route names no gateway.
-
 one patch remains, `scripts/patch_veilid_inspect.sh`, applied after every
 `flutter pub get` (`make deps`, both ci jobs) and by `scripts/build_wasm.sh`. a
 rebuilder (f-droid) has to run it too to reproduce a release. in veilid
@@ -239,11 +235,13 @@ that anchor.
 
 `VeilidService.startup` adds our own bootstrap node, veilid.tech (a
 `veilid-server` with direct bootstrap on), to veilid's default list, so a
-veilid.net bootstrap outage does not strand the app. it publishes no TXT record,
-so native builds dial it as `tcp://veilid.tech:5150` and web as
-`ws://veilid.tech:5150/ws`, the only forms each can reach directly. it serves the
-foundation-signed records it bootstrapped from, so it adds a route onto the
-network rather than a new trust root (`veilistBootstraps`).
+veilid.net bootstrap outage does not strand the app. veilid expands a bare
+hostname (`veilid.tech`) over `bootstrap_protocols` (WSS + WebTransport on port
+5150); native builds also add `tcp://veilid.tech:5150`, and non-https web pages
+also add `ws://veilid.tech:5150/ws` (omitted on https pages where browsers block
+clear `ws://` as mixed content). it serves the foundation-signed records it
+bootstrapped from, so it adds a route onto the network rather than a new trust
+root (`veilistBootstraps`).
 
 `VeilidService.startup` also opens its shared routing context via
 `safeRoutingContext(stability: Stability.lowLatency, sequencing: Sequencing.preferUnordered)`,
@@ -261,18 +259,20 @@ found, whether it was complete, how long it took), `VEILIST_WRITE` and
 `VEILIST_APP_ID_SUFFIX=.diag` in the environment builds that apk under a second
 application id so it installs beside a release whose signing key it lacks.
 
-the android toolchain is pinned to AGP 8.13.2 + gradle 8.14.3: flutter needs at
-least AGP 8.11.1 and gradle 8.14, veilid's plugin builds with AGP 8.13.2, and AGP
-9 reads only a new DSL that the flutter gradle plugin cannot apply to yet.
+the android toolchain pins live in `android/settings.gradle.kts` and
+`android/gradle/wrapper/gradle-wrapper.properties` (matching the pinned flutter
+sdk's defaults, with `android.newDsl=false` and `android.builtInKotlin=false` in
+`android/gradle.properties`).
 
 release apks are signed with a persistent key (from `android/key.properties` or
 `VEILIST_KEYSTORE*` in ci) rather than the debug key, and the app's version comes
 only from `pubspec.yaml`. both exist so a release can be reproduced from its tag
 and updated in place; see DISTRIBUTION.md.
 
-`scripts/build_icons.sh` renders every platform icon (android mipmaps, ios
-appiconset, web, and the linux hicolor theme) from the two svg sources in
-`assets/icon/`, so the icon is edited in one place rather than as two dozen pngs.
+`scripts/build_icons.sh` renders every platform icon (android legacy mipmaps,
+ios appiconset, web, and the linux hicolor theme) from `docs/media/icon.svg`
+(with `docs/media/icon-mono.svg` mirroring the android 13+ monochrome adaptive
+layer), so the icon is edited in one place rather than as two dozen pngs.
 
 on linux the icon and the app's NAME come out of the same mechanism: a shell
 matches a window to a desktop entry by application id - gtk takes both the

@@ -3,6 +3,7 @@
 
 FLUTTER := mise exec -- flutter
 DART := mise exec -- dart
+PYTHON := mise exec -- python3
 
 # default build target. web is the most portable and is also the browser
 # fallback; other targets have platform-native rust build prerequisites.
@@ -10,13 +11,18 @@ BUILD_TARGET ?= web
 
 .DEFAULT_GOAL := build
 
-.PHONY: build build-apk build-linux build-web run analyze fmt fmt-check lint \
-	test test-e2e test-release-workflow bump precommit wasm deps clean \
-	clean-intermediates android-e2e-setup test-ui-e2e test-ui-e2e-two \
-	test-release-smoke test-compliance install-linux test-linux-desktop
+.PHONY: build build-apk build-linux build-web web-tarball run analyze fmt \
+	fmt-check lint test test-e2e test-release-workflow test-brand-media bump \
+	release media precommit wasm deps clean clean-intermediates \
+	android-e2e-setup test-ui-e2e test-ui-e2e-two test-release-smoke \
+	test-compliance install-linux test-linux-desktop
 
+ifeq ($(BUILD_TARGET),web)
+build: build-web
+else
 build: deps
 	$(FLUTTER) build $(BUILD_TARGET)
+endif
 
 build-apk: deps
 	$(FLUTTER) build apk
@@ -30,14 +36,25 @@ build-linux: deps
 install-linux: build-linux
 	scripts/install_linux.sh
 
-# production web build for deployment at veilid.tech/list. builds the wasm blob
-# if missing and pins --base-href so assets resolve under /list/ (a plain
-# `flutter build web` defaults to / and breaks the sub-path deploy). serve the
-# output at build/web with the COOP/COEP headers (see CONTRIBUTING.md).
+# production web build for deployment at https://veilid.tech/list/. builds the
+# wasm blob if missing, pins --base-href so assets resolve under /list/ (a plain
+# `flutter build web` defaults to / and breaks sub-path deploys), and writes a
+# deterministic tarball at dist/veilist-web.tar.gz for cinch deployment.
 WEB_BASE_HREF ?= /list/
 build-web: deps
 	test -f web/wasm/veilid_flutter.js || $(MAKE) wasm
 	$(FLUTTER) build web --base-href $(WEB_BASE_HREF)
+	$(MAKE) web-tarball
+
+# package build/web into a deterministic tarball at dist/veilist-web.tar.gz
+# (files at archive root, omitting .last_build_id) so cinch is a no-op when
+# unchanged.
+web-tarball:
+	mkdir -p dist
+	tar -C build/web --exclude=.last_build_id \
+		--sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+		-cf - . | gzip -n > dist/veilist-web.tar.gz.tmp
+	mv dist/veilist-web.tar.gz.tmp dist/veilist-web.tar.gz
 
 run: deps
 	$(FLUTTER) run
@@ -47,18 +64,18 @@ deps:
 	# let sparse inspect_dht_record calls reach DoneEarly on unwritten subkeys.
 	bash scripts/patch_veilid_inspect.sh
 
-analyze:
+analyze: deps
 	$(FLUTTER) analyze
 
 fmt:
 	$(DART) format lib test
 
-fmt-check:
+fmt-check: deps
 	$(DART) format --output=none --set-exit-if-changed lib test
 
 lint: fmt-check analyze
 
-test:
+test: deps
 	$(FLUTTER) test
 
 # end-to-end (default target is android, the most faithful true e2e): the shared
@@ -75,14 +92,37 @@ test-e2e: deps
 # pass LEVEL=patch|minor|major, VERSION=X.Y.Z, and/or BUILD=M to override.
 LEVEL ?= minor
 bump:
-	python3 scripts/bump.py --level "$(LEVEL)" \
+	$(PYTHON) scripts/bump.py --level "$(LEVEL)" \
 		$(if $(VERSION),--version "$(VERSION)") \
 		$(if $(BUILD),--build "$(BUILD)")
 
-test-release-workflow:
-	python3 test/release_workflow_test.py
+# forge-portable local release packaging into dist/ with sorted SHA256SUMS.
+# packages the linux desktop bundle; pass RELEASE_ANDROID=1 to also package the
+# arm64 release apk (requires android/key.properties or VEILIST_KEY* env vars).
+release: deps
+	$(FLUTTER) config --enable-linux-desktop
+	$(FLUTTER) build linux --release
+	rm -rf dist && mkdir -p dist
+	ver="$$(sed -n 's/^version: \([0-9.]*\)+.*/\1/p' pubspec.yaml)"; \
+	tar -C build/linux/x64/release/bundle -czf "dist/veilist-$${ver}-linux-x64.tar.gz" .
+	if [ "$(RELEASE_ANDROID)" = "1" ]; then \
+		$(FLUTTER) build apk --release --split-per-abi --target-platform android-arm64; \
+		cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/; \
+	fi
+	cd dist && export LC_ALL=C && sha256sum * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS
 
-precommit: lint test test-release-workflow
+# regenerate docs/media/hero.png (1280x800 dark-mode fixture capture).
+media: deps
+	$(FLUTTER) test --update-goldens test/media/capture_hero.dart
+	optipng -o2 -quiet docs/media/hero.png
+
+test-release-workflow:
+	$(PYTHON) test/release_workflow_test.py
+
+test-brand-media:
+	$(PYTHON) test/brand_media_test.py
+
+precommit: lint test test-release-workflow test-brand-media
 
 # build the veilid wasm blob and stage it under web/wasm/ for the web build.
 wasm: deps
@@ -130,7 +170,7 @@ test-linux-desktop:
 
 # remove heavy build intermediates while keeping final build outputs (e.g. build/web).
 clean-intermediates:
-	rm -rf .dart_tool android/build coverage \
+	rm -rf .dart_tool android/build android/.kotlin coverage \
 		build/native_assets build/wasm-target build/test_cache \
 		build/unit_test_assets
 	find test scripts -type d \( -name __pycache__ -o -name .pytest_cache \) -exec rm -rf {} +

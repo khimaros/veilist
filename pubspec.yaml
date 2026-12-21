@@ -26,7 +26,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # arm64 alone), reaching 6000 at 0.4.0, so armv7 and x86_64 start from nothing
 # whenever they are added. pre-0.3 releases used the ci run number and shipped
 # arm64 as 2005/2006.
-version: 0.10.0+10000000
+version: 0.11.0+11000000
 
 environment:
   sdk: ^3.12.2
@@ -40,6 +40,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # official material design widgets (extracted from package:flutter/material.dart in flutter 3.50).
+  material_ui: ^1.14.0
 
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
@@ -51,7 +53,7 @@ dependencies:
   veilid:
     git:
       url: https://gitlab.com/veilid/veilid.git
-      ref: v0.5.8
+      ref: v0.6.0
       path: veilid-flutter
 
   # app_links delivers incoming share links (custom scheme + universal/app
@@ -60,7 +62,7 @@ dependencies:
 
   # material you: pull the accent color from the device (android 12+), falling
   # back to a seed color.
-  dynamic_color: ^1.7.0
+  dynamic_color: ^2.1.0
 
   # renders the share link as a scannable qr code in the share dialog.
   qr_flutter: ^4.1.0

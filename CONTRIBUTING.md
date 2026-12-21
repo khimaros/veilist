@@ -30,12 +30,13 @@ make install-linux  # register the built linux bundle with the desktop
 make clean
 ```
 
-the app icon is rendered from `assets/icon/*.svg` by `scripts/build_icons.sh`
-(needs inkscape); edit the svg and re-run it rather than touching the pngs. that
-includes the linux hicolor theme under `linux/packaging/icons`, which cmake
-installs into the bundle next to the desktop entry it generates from the
-application id - see DESIGN.md for why the entry is what gives the app its name
-and icon on a linux desktop.
+the app icon is rendered from `docs/media/icon.svg` by `scripts/build_icons.sh`
+(needs inkscape and imagemagick); edit the svg and re-run it rather than
+touching the pngs (android adaptive vector drawables live under
+`android/app/src/main/res/drawable/`). that includes the linux hicolor theme
+under `linux/packaging/icons`, which cmake installs into the bundle next to the
+desktop entry it generates from the application id - see DESIGN.md for why the
+entry is what gives the app its name and icon on a linux desktop.
 
 ## workflow
 
@@ -137,7 +138,9 @@ both ways over the live dht, so each hop crosses a device boundary.
 the android native veilid library is compiled during the build; that needs the
 android rust targets (`rustup target add aarch64-linux-android
 x86_64-linux-android ...`) and `ANDROID_HOME` set (veilid-core's build.rs reads
-it). the toolchain is pinned to AGP 8.13.2 + gradle 8.14.3 (see DESIGN.md).
+it). the android AGP, gradle, and kotlin pins live in
+`android/settings.gradle.kts` and `android/gradle/wrapper/gradle-wrapper.properties`
+(see DESIGN.md).
 
 the run builds each role with `--dart-define=VEILIST_IPV4_ONLY=true`. without
 it, veilid misreads the emulator's slirp site-local ipv6 (`fec0::`) as a global

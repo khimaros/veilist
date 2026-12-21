@@ -10,6 +10,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+WORKFLOWS_DIR = ROOT / ".github/workflows"
+RELEASE_NOTES = ROOT / ".github/release-notes.md"
 MAKEFILE = ROOT / "Makefile"
 BUMP_SCRIPT = ROOT / "scripts/bump.py"
 SHA_USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
@@ -98,6 +100,40 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("GITHUB_REF_NAME#v", check)
         self.assertIn("pubspec.yaml", check)
 
+    def test_release_notes_template_and_publish_wiring(self):
+        self.assertTrue(RELEASE_NOTES.is_file(), "expected .github/release-notes.md")
+        notes = RELEASE_NOTES.read_text(encoding="utf-8")
+        self.assertTrue(notes.isascii(), "release-notes.md must be ASCII only")
+        self.assertIn("## install", notes)
+        self.assertIn("## quick start", notes)
+        self.assertIn("https://github.com/khimaros/veilist", notes)
+        self.assertIn("reap install github.com/khimaros/veilist", notes)
+        self.assertIn("SHA256SUMS", notes)
+        publish = self.text.split("\n  publish:\n", 1)[1].split("\n  pages:\n", 1)[0]
+        self.assertIn("actions/checkout@", publish)
+        self.assertIn('--notes "$(cat .github/release-notes.md)"', publish)
+        self.assertIn("--generate-notes", publish)
+
+    def test_obtainium_and_reap_asset_names(self):
+        self.assertIn("app-arm64-v8a-release.apk", self.text)
+        self.assertIn("veilist-${GITHUB_REF_NAME#v}-linux-x64.tar.gz", self.text)
+
+    def test_tag_only_github_pages(self):
+        self.assertFalse(
+            (WORKFLOWS_DIR / "pages.yml").exists(),
+            "Pages deploy must live in tag-only release.yml, not a branch pages.yml",
+        )
+        top = self.text.split("\njobs:", 1)[0]
+        self.assertNotIn("pages: write", top)
+        self.assertNotIn("id-token: write", top)
+        self.assertIn("actions/upload-pages-artifact@", self.text)
+        self.assertIn("\n  pages:\n", self.text)
+        pages = self.text.split("\n  pages:\n", 1)[1]
+        self.assertIn("pages: write", pages)
+        self.assertIn("id-token: write", pages)
+        self.assertIn("name: github-pages", pages)
+        self.assertIn("actions/deploy-pages@", pages)
+
 
 class BumpScriptTest(unittest.TestCase):
     def _run_bump(self, content: str, *args: str) -> tuple[subprocess.CompletedProcess[str], str]:
@@ -118,8 +154,22 @@ class BumpScriptTest(unittest.TestCase):
         text = BUMP_SCRIPT.read_text(encoding="utf-8")
         self.assertTrue(text.isascii(), "scripts/bump.py must be ASCII only")
         makefile = MAKEFILE.read_text(encoding="utf-8")
-        self.assertRegex(makefile, r"(?m)^bump:")
+        for target in (
+            "build",
+            "lint",
+            "test",
+            "test-e2e",
+            "precommit",
+            "bump",
+            "release",
+            "clean",
+            "clean-intermediates",
+        ):
+            self.assertRegex(makefile, rf"(?m)^{re.escape(target)}:", f"missing target {target}")
         self.assertIn("scripts/bump.py", makefile)
+        self.assertIn("dist/veilist-web.tar.gz", makefile)
+        self.assertIn("--exclude=.last_build_id", makefile)
+        self.assertIn("build: build-web", makefile)
 
     def test_default_minor_bump_and_follow_up_command(self):
         src = "name: veilist\n# keep comment\nversion: 0.9.6+9600000\n"

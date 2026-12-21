@@ -2,11 +2,16 @@
 # flutter drives the android/linux/web builds; dart ships inside it. pin the
 # bare version (no "-stable" suffix): newer mise appends the channel itself, so a
 # suffixed version yields a doubled "-stable-stable" download url that 404s.
-flutter = "3.47.9"
+flutter = "3.50.3"
 # rust builds the veilid native library (ffi) and the wasm blob for web.
-rust = "1.97.0"
+# pinned to 1.95.0 to match veilid v0.6.0's veilid-flutter/rust/rust-toolchain.toml
+# (native_toolchain_rust invokes `rustup run 1.95.0` directly).
+rust = "1.95.0"
 # android sdk + jdk for the android build and the emulator e2e. the emulator
 # package and a system image are added into this sdk by
 # test/scripts/android_e2e_setup.sh.
 android-sdk = "16.0"
-java = "temurin-21"
+java = "temurin-21.0.13.1+2.0.LTS"
+# python + uv run the release/bump helpers and e2e suites.
+python = "3.14.7"
+uv = "0.14.0"

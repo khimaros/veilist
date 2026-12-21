@@ -4,12 +4,13 @@
 import 'dart:async';
 
 import 'package:dynamic_color/dynamic_color.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'data/list_network.dart';
 import 'data/list_repository.dart';
 import 'data/list_store.dart';
 import 'e2e/test_hook.dart';
+import 'ui/brand_theme.dart';
 import 'ui/link_handler.dart';
 import 'ui/listing_page.dart';
 import 'veilid/veilid_service.dart';
@@ -20,10 +21,6 @@ const bool _e2e = bool.fromEnvironment('VEILIST_E2E');
 /// the running repository, exposed only so the driver e2e command handler (see
 /// test/driver/app.dart) can drive foreground-sync on/off. null in normal runs.
 ListRepository? e2eRepository;
-
-// fallback accent when the platform has no dynamic color; matches the gnome/
-// libadwaita default "blue" accent (#3584e4).
-const Color _seed = Color(0xFF3584E4);
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -135,21 +132,25 @@ class _VeilistAppState extends State<VeilistApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    // material you: use the device's dynamic color when available (android
-    // 12+), otherwise a seed color. dark mode by default.
+    // material you: use the device's dynamic accent when available (android
+    // 12+), otherwise the #38bdf8 sky brand accent. dark OLED mode by default (R14).
     return DynamicColorBuilder(
       builder: (lightDynamic, darkDynamic) {
-        final light = lightDynamic ?? ColorScheme.fromSeed(seedColor: _seed);
-        final dark =
-            darkDynamic ??
-            ColorScheme.fromSeed(seedColor: _seed, brightness: Brightness.dark);
+        final lightAccent = lightDynamic?.primary ?? BrandTokens.accent;
+        final darkAccent = darkDynamic?.primary ?? BrandTokens.accent;
         return MaterialApp(
           title: 'veilist',
           debugShowCheckedModeBanner: false,
           navigatorKey: _navigatorKey,
           themeMode: ThemeMode.dark,
-          theme: ThemeData(colorScheme: light, useMaterial3: true),
-          darkTheme: ThemeData(colorScheme: dark, useMaterial3: true),
+          theme: buildBrandTheme(
+            accent: lightAccent,
+            brightness: Brightness.light,
+          ),
+          darkTheme: buildBrandTheme(
+            accent: darkAccent,
+            brightness: Brightness.dark,
+          ),
           home: ListingPage(repository: widget.repository),
           // a launch link is opened behind this cover, then it is removed to
           // reveal the list - so the listing never flashes in between.

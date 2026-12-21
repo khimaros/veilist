@@ -54,15 +54,16 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="veilist"/>
             </intent-filter>
-            <!-- the http web-fallback url (veilid.tech/list). http app links
-                 cannot be auto-verified, so this offers - not forces - opening
-                 these links in the app; users without the app get the web
-                 fallback in a browser. -->
+            <!-- web-fallback urls (veilid.tech/list and khimaros.github.io/veilist).
+                 offers opening these links in the app; users without the app get
+                 the web fallback in a browser. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https" android:host="veilid.tech" android:pathPrefix="/list"/>
                 <data android:scheme="http" android:host="veilid.tech" android:pathPrefix="/list"/>
+                <data android:scheme="https" android:host="khimaros.github.io" android:pathPrefix="/veilist"/>
             </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.
