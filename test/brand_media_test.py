@@ -61,14 +61,29 @@ class BrandMediaTest(unittest.TestCase):
         self.assertIn("@drawable/ic_launcher_foreground", adaptive)
         self.assertIn("@drawable/ic_launcher_monochrome", adaptive)
 
-        for name in ("ic_launcher_foreground.xml", "ic_launcher_monochrome.xml"):
-            drawable = ANDROID_RES / "drawable" / name
-            self.assertTrue(drawable.is_file(), f"missing {drawable}")
-            text = drawable.read_text(encoding="utf-8")
-            self.assertIn('android:viewportWidth="108"', text)
-            self.assertIn('android:viewportHeight="108"', text)
-            self.assertIn('android:scaleX="1.3905"', text)
-            self.assertIn('android:translateX="20.628"', text)
+        fg_path = ANDROID_RES / "drawable/ic_launcher_foreground.xml"
+        self.assertTrue(fg_path.is_file(), f"missing {fg_path}")
+        fg_text = fg_path.read_text(encoding="utf-8")
+        self.assertIn('android:viewportWidth="108"', fg_text)
+        self.assertIn('android:viewportHeight="108"', fg_text)
+        self.assertIn('android:scaleX="1.3905"', fg_text)
+        self.assertIn('android:translateX="20.628"', fg_text)
+
+        mono_path = ANDROID_RES / "drawable/ic_launcher_monochrome.xml"
+        self.assertTrue(mono_path.is_file(), f"missing {mono_path}")
+        mono_text = mono_path.read_text(encoding="utf-8")
+        self.assertIn('android:viewportWidth="108"', mono_text)
+        self.assertIn('android:viewportHeight="108"', mono_text)
+        self.assertIn('android:translateX="30"', mono_text)
+        self.assertIn('android:translateY="30"', mono_text)
+        self.assertNotIn("android:scaleX", mono_text)
+        self.assertNotIn("android:scaleY", mono_text)
+        widths = re.findall(r'android:strokeWidth="([^"]+)"', mono_text)
+        self.assertTrue(widths, "expected stroked paths in ic_launcher_monochrome.xml")
+        self.assertTrue(
+            all(w == "1.2" for w in widths),
+            f"expected uniform 1.2 strokeWidth, got {widths}",
+        )
 
     def test_web_and_desktop_icons_wired(self):
         web_svg = WEB_DIR / "favicon.svg"
