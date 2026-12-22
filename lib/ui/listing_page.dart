@@ -118,7 +118,7 @@ class ListingPage extends StatelessWidget {
     ShareLink link,
   ) async {
     try {
-      final local = await repository.joinList(link);
+      final local = await repository.joinList(link, warm: false);
       await navigator.push(
         MaterialPageRoute<void>(
           builder: (_) => ListDetailPage(repository: repository, local: local),
@@ -234,6 +234,8 @@ class _ListTile extends StatelessWidget {
 
 /// shows both link forms with copy buttons. shared by listing and detail.
 Future<void> showShareDialog(BuildContext context, ShareLink link) {
+  final webUrl = link.toWebUri().toString();
+  final appUrl = link.toAppUri().toString();
   return showDialog<void>(
     context: context,
     builder: (_) => AlertDialog(
@@ -255,7 +257,8 @@ Future<void> showShareDialog(BuildContext context, ShareLink link) {
                   color: Colors.white,
                   padding: const EdgeInsets.all(8),
                   child: QrImageView(
-                    data: link.toAppUri().toString(),
+                    data: webUrl,
+                    semanticsLabel: webUrl,
                     version: QrVersions.auto,
                     size: 180,
                     eyeStyle: const QrEyeStyle(
@@ -271,11 +274,15 @@ Future<void> showShareDialog(BuildContext context, ShareLink link) {
               ),
               const SizedBox(height: 12),
               _CopyRow(
+                label: 'web link',
+                value: webUrl,
+                valueKey: const Key('web_link_value'),
+              ),
+              _CopyRow(
                 label: 'app link',
-                value: link.toAppUri().toString(),
+                value: appUrl,
                 valueKey: const Key('app_link_value'),
               ),
-              _CopyRow(label: 'web link', value: link.toWebUri().toString()),
             ],
           ),
         ),

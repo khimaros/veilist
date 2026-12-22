@@ -19,12 +19,18 @@ class _HoldReadNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async {
     if (!forceRefresh) return (docs: const <int, String>{}, complete: false);
     lastProgress = onProgress;
     await forcedReadGate.future;
-    return super.readDocs(recordKey, memberCount, forceRefresh: true);
+    return super.readDocs(
+      recordKey,
+      memberCount,
+      forceRefresh: true,
+      verifyHeld: verifyHeld,
+    );
   }
 }
 

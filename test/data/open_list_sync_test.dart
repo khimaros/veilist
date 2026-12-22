@@ -34,9 +34,15 @@ class LatentNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async => isReady
-      ? super.readDocs(recordKey, memberCount, forceRefresh: forceRefresh)
+      ? super.readDocs(
+          recordKey,
+          memberCount,
+          forceRefresh: forceRefresh,
+          verifyHeld: verifyHeld,
+        )
       : (docs: const <int, String>{}, complete: false);
 }
 
@@ -57,6 +63,7 @@ class PartialReadNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async {
     if (!forceRefresh) {
@@ -68,6 +75,7 @@ class PartialReadNetwork extends FakeListNetwork {
       recordKey,
       memberCount,
       forceRefresh: forceRefresh,
+      verifyHeld: verifyHeld,
     );
     if (_networkReads++ > 0) return all;
     return (
@@ -94,11 +102,17 @@ class StaleReplicaNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async {
     final stale = staleDocs;
     if (stale == null) {
-      return super.readDocs(recordKey, memberCount, forceRefresh: forceRefresh);
+      return super.readDocs(
+        recordKey,
+        memberCount,
+        forceRefresh: forceRefresh,
+        verifyHeld: verifyHeld,
+      );
     }
     return (docs: Map.of(stale), complete: true);
   }
@@ -120,14 +134,18 @@ class SeqCollidingNetwork extends FakeListNetwork {
   int dropped = 0;
 
   @override
-  Future<void> writeDoc(String recordKey, int memberIndex, String json) async {
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
     final slot = '$recordKey/$memberIndex';
     final stamped = (_committed[slot] ?? 0) + 1;
     // the fanout takes long enough for another edit's write to start.
     await Future<void>.delayed(const Duration(milliseconds: 10));
     if (stamped <= (_committed[slot] ?? 0)) {
       dropped++;
-      return;
+      return null;
     }
     _committed[slot] = stamped;
     return super.writeDoc(recordKey, memberIndex, json);
@@ -149,6 +167,7 @@ class ForgetfulNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async => (docs: const <int, String>{}, complete: true);
 }
@@ -164,6 +183,7 @@ class UnreadableNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async => throw StateError('record not reachable');
 }
@@ -186,10 +206,16 @@ class OfflineCachedNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async {
     if (isReady) {
-      return super.readDocs(recordKey, memberCount, forceRefresh: forceRefresh);
+      return super.readDocs(
+        recordKey,
+        memberCount,
+        forceRefresh: forceRefresh,
+        verifyHeld: verifyHeld,
+      );
     }
     return (
       docs: {
@@ -210,7 +236,11 @@ class OrderRecordingNetwork extends FakeListNetwork {
   final List<String> events = [];
 
   @override
-  Future<void> writeDoc(String recordKey, int memberIndex, String json) async {
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
     await Future<void>.delayed(const Duration(milliseconds: 10));
     events.add('write');
     return super.writeDoc(recordKey, memberIndex, json);
@@ -237,6 +267,7 @@ class SlowReadNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async {
     if (!forceRefresh) return super.readDocs(recordKey, memberCount);
@@ -244,7 +275,12 @@ class SlowReadNetwork extends FakeListNetwork {
     if (inFlight > maxInFlight) maxInFlight = inFlight;
     try {
       await (delay == null ? gate.future : Future<void>.delayed(delay!));
-      return await super.readDocs(recordKey, memberCount, forceRefresh: true);
+      return await super.readDocs(
+        recordKey,
+        memberCount,
+        forceRefresh: true,
+        verifyHeld: verifyHeld,
+      );
     } finally {
       inFlight--;
     }
@@ -295,6 +331,7 @@ class InspectBlindNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async => (
     docs: {
@@ -1209,4 +1246,179 @@ void main() {
     expect(stored(dht, rec, 1), containsAll(['eggs', 'bread']));
     open.dispose();
   });
+
+  test('two devices sharing a member slot converge on both edits', () async {
+    // opening the same share link on two devices (or a non-owner re-sharing)
+    // puts both on the same memberIndex. previously OpenList ignored reads and
+    // watch events for local.memberIndex once _mineResolved, so both devices
+    // reported "synced" while holding different versions of the list.
+    final dht = FakeDht();
+    final rec = dht.createRecord();
+    writeMember(
+      dht,
+      rec.recordKey,
+      0,
+      Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+    );
+    writeMember(
+      dht,
+      rec.recordKey,
+      1,
+      Contribution()..addItem('a', 'eggs', const LogicalTs(2, 1)),
+    );
+
+    final devA = openAs(dht, rec, member: 1, clock: HybridClock());
+    final devB = openAs(dht, rec, member: 1, clock: HybridClock());
+    await devA.open();
+    await devB.open();
+    await settle();
+
+    await devA.addItem('from a');
+    await settle();
+    expect(
+      devB.items.map((i) => i.text),
+      containsAll(['milk', 'eggs', 'from a']),
+    );
+
+    // simulate a missed watch update so devB writes without seeing devA's next
+    // edit first; both must still converge to the union once the write lands.
+    dht.dropNextChanges(1);
+    await devA.addItem('only a');
+    await settle();
+    await devB.addItem('only b');
+    await settle();
+    await settle();
+
+    expect(
+      devA.items.map((i) => i.text),
+      containsAll(['milk', 'eggs', 'from a', 'only a', 'only b']),
+    );
+    expect(
+      devB.items.map((i) => i.text),
+      containsAll(['milk', 'eggs', 'from a', 'only a', 'only b']),
+    );
+    expect(
+      stored(dht, rec, 1),
+      containsAll(['eggs', 'from a', 'only a', 'only b']),
+    );
+    devA.dispose();
+    devB.dispose();
+  });
+
+  test('local edits missing from the dht self-heal on open', () async {
+    // an edit persisted to localDoc that never made it to the dht (closed
+    // mid-write, transient write error, or offline edit reopened later) used to
+    // leave this device showing the item + "synced" while peers never saw it.
+    final dht = FakeDht();
+    final rec = dht.createRecord();
+    writeMember(
+      dht,
+      rec.recordKey,
+      0,
+      Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+    );
+    final ahead = MemberDoc(
+      contribution: Contribution()
+        ..addItem('m', 'lost write', const LogicalTs(5, 1)),
+    );
+
+    final open = openAs(
+      dht,
+      rec,
+      member: 1,
+      localDoc: jsonEncode(ahead.toJson()),
+    );
+    await open.open();
+    await settle();
+    await settle();
+
+    expect(stored(dht, rec, 1), contains('lost write'));
+    open.dispose();
+  });
+
+  test(
+    'read-only open does not confirm an empty slot until first edit',
+    () async {
+      // confirming an empty slot via readMemberDoc runs a full 20-peer dht fanout
+      // (8-15s on mobile/safari). a viewer who never edits must not pay for it.
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()..addItem('o', 'owners', const LogicalTs(1, 0)),
+      );
+      final net = InspectBlindNetwork(dht, hidden: 2);
+      final open = openAs(dht, rec, member: 1, net: net);
+      await open.open();
+      await settle();
+      await settle();
+      expect(net.confirms, 0);
+
+      await open.addItem('first edit');
+      await settle();
+      await settle();
+      expect(net.confirms, 1);
+      expect(stored(dht, rec, 1), ['first edit']);
+      open.dispose();
+    },
+  );
+
+  test('a dht write conflict merges the network doc and retries', () async {
+    // setDHTValue returns the network's winning doc when another writer (or a
+    // higher sequence) beat us, rejecting our write without throwing. OpenList
+    // must merge that conflicting doc and re-publish the union so neither edit
+    // is silently dropped while the chip flips to "synced".
+    final dht = FakeDht();
+    final rec = dht.createRecord();
+    writeMember(
+      dht,
+      rec.recordKey,
+      0,
+      Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+    );
+    final peerDoc = jsonEncode(
+      MemberDoc(
+        contribution: Contribution()
+          ..addItem('p', 'from conflict', const LogicalTs(5, 1)),
+      ).toJson(),
+    );
+    final net = _ConflictOnceNetwork(dht, conflictDoc: peerDoc);
+    final open = openAs(dht, rec, member: 1, net: net);
+    await open.open();
+    await settle();
+
+    await open.addItem('mine');
+    await settle();
+    await settle();
+
+    expect(net.writes, 2);
+    expect(stored(dht, rec, 1), containsAll(['from conflict', 'mine']));
+    expect(
+      open.items.map((i) => i.text),
+      containsAll(['milk', 'from conflict', 'mine']),
+    );
+    open.dispose();
+  });
+}
+
+// rejects the first write with [conflictDoc] (as veilid's setDHTValue does on
+// sequence conflict) and accepts subsequent writes.
+class _ConflictOnceNetwork extends FakeListNetwork {
+  _ConflictOnceNetwork(super.dht, {required this.conflictDoc});
+
+  final String conflictDoc;
+  int writes = 0;
+
+  @override
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
+    writes++;
+    if (writes == 1) return conflictDoc;
+    return super.writeDoc(recordKey, memberIndex, json);
+  }
 }

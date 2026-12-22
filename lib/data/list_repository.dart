@@ -33,6 +33,10 @@ const Duration kRepublishInterval = Duration(hours: 6);
 /// at once would instead swamp the node.
 const int kForegroundSyncConcurrency = 6;
 
+/// lower roster sync concurrency on web so a browser node's single relay and
+/// limited wss connection pool (especially on safari) are not saturated.
+const int kForegroundSyncConcurrencyWeb = 2;
+
 /// how long after a failed sync the roster tries that list again. an empty
 /// lookup is routine on a weak node, and with no watch up for the list nothing
 /// else would bring it back before the next reconnect.
@@ -152,8 +156,9 @@ class ListRepository extends ChangeNotifier {
   }
 
   /// join a list from a share link. idempotent: re-joining returns the known
-  /// entry. best-effort fetches the title for the listing cache.
-  Future<LocalList> joinList(ShareLink link) async {
+  /// entry. set [warm] to false when the caller opens [ListDetailPage] right
+  /// away so navigation is instant and avoids duplicate open/close work.
+  Future<LocalList> joinList(ShareLink link, {bool warm = true}) async {
     final known = _byKey(link.recordKey);
     if (known != null) return known;
 
@@ -165,7 +170,7 @@ class ListRepository extends ChangeNotifier {
       title: '',
       addedAt: _nowMicros(),
     );
-    if (_network.isReady) {
+    if (warm && _network.isReady) {
       var opened = false;
       try {
         final memberCount = await _network.openRecord(
@@ -415,11 +420,14 @@ class ListRepository extends ChangeNotifier {
     await _syncEach(keys, pass);
   }
 
-  Future<void> _syncEach(List<String> keys, int pass) =>
-      _eachLimited(keys, kForegroundSyncConcurrency, (key) async {
-        await _untilNoneOpen();
-        if (pass == _pass) await _syncDirty(key);
-      });
+  Future<void> _syncEach(List<String> keys, int pass) => _eachLimited(
+    keys,
+    kIsWeb ? kForegroundSyncConcurrencyWeb : kForegroundSyncConcurrency,
+    (key) async {
+      await _untilNoneOpen();
+      if (pass == _pass) await _syncDirty(key);
+    },
+  );
 
   // bring back the lists whose sync failed. offline nothing is lost by stopping
   // here: the reconnect runs a whole pass. it joins the running pass's number
@@ -490,7 +498,7 @@ class ListRepository extends ChangeNotifier {
       // less than is there, and noting that as the content would mark the list
       // changed on the strength of a read that reached nothing (see R16).
       if (read.complete) _noteContent(list, foldDigest(folded.items));
-      await _republishIfStale(list);
+      await _republishIfNeeded(list, read);
       _unreached.remove(recordKey);
     } catch (e) {
       debugPrint('VEILIST_SYNC_FAIL $recordKey: $e');
@@ -499,16 +507,41 @@ class ListRepository extends ChangeNotifier {
     }
   }
 
-  // re-write this device's own doc so the storage nodes holding the record keep
-  // it. a record nobody writes to is evicted, and then the members can no
-  // longer reach each other however online they are. skipped while the list is
-  // open, so this never races that list's own writes.
-  Future<void> _republishIfStale(LocalList list) async {
-    final doc = list.localDoc;
-    if (doc == null || _openCounts.containsKey(list.recordKey)) return;
+  // keep this device's own doc current and alive on the dht: merge any newer
+  // shared-slot doc from the network into localDoc, and re-write when either
+  // the lru keepalive interval has elapsed or localDoc holds edits absent from
+  // the dht copy. skipped while the list is open so it never races OpenList.
+  Future<void> _republishIfNeeded(LocalList list, DocsRead read) async {
+    final raw = list.localDoc;
+    if (raw == null || _openCounts.containsKey(list.recordKey)) return;
+    var localDoc = _decodeDoc(raw);
+    final netRaw = read.docs[list.memberIndex];
+    final netDoc = netRaw == null ? null : _decodeDoc(netRaw);
+    if (netDoc != null && netDoc.hasNewerThan(localDoc)) {
+      localDoc = localDoc.mergedWith(netDoc);
+      list.localDoc = jsonEncode(localDoc.toJson());
+      await _store.save(list);
+    }
     final now = _nowMicros();
-    if (now - list.republishedAt < kRepublishInterval.inMicroseconds) return;
-    await _network.writeDoc(list.recordKey, list.memberIndex, doc);
+    final stale = now - list.republishedAt >= kRepublishInterval.inMicroseconds;
+    final ahead =
+        read.complete && read.docs.isNotEmpty && localDoc.hasNewerThan(netDoc);
+    if (!stale && !ahead) return;
+    var payload = jsonEncode(localDoc.toJson());
+    final conflict = await _network.writeDoc(
+      list.recordKey,
+      list.memberIndex,
+      payload,
+    );
+    if (conflict != null) {
+      final incoming = _decodeDoc(conflict);
+      localDoc = localDoc.mergedWith(incoming);
+      payload = jsonEncode(localDoc.toJson());
+      list.localDoc = payload;
+      if (localDoc.hasNewerThan(incoming)) {
+        await _network.writeDoc(list.recordKey, list.memberIndex, payload);
+      }
+    }
     list.republishedAt = now;
     await _store.save(list);
   }

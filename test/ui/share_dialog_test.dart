@@ -36,7 +36,17 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.byType(QrImageView), findsOneWidget);
-    expect(find.byKey(const Key('app_link_value')), findsOneWidget);
+    final qr = tester.widget<QrImageView>(find.byType(QrImageView));
+    expect(qr.semanticsLabel, link.toWebUri().toString());
+    final webFinder = find.byKey(const Key('web_link_value'));
+    final appFinder = find.byKey(const Key('app_link_value'));
+    expect(webFinder, findsOneWidget);
+    expect(appFinder, findsOneWidget);
+    expect(tester.widget<Text>(webFinder).data, startsWith('https://'));
+    expect(
+      tester.getTopLeft(webFinder).dy,
+      lessThan(tester.getTopLeft(appFinder).dy),
+      reason: 'https web link should be the primary default share link',
+    );
   });
 }

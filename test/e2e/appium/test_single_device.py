@@ -133,6 +133,8 @@ def test_share_dialog_shows_qr_and_links(driver):
     flows.open_list(driver, name)
     ui.tap(driver, ui.tooltip("share"))
     ui.wait_for(driver, ui.type_("QrImageView"))
+    web_link = ui.get_text(driver, ui.key("web_link_value"))
+    assert web_link.startswith("https://"), web_link
     link = ui.get_text(driver, ui.key("app_link_value"))
     assert link.startswith("veilist://"), link
     ui.tap(driver, ui.text("done"))

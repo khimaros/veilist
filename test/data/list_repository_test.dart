@@ -23,7 +23,7 @@ class WriteRecordingNetwork extends FakeListNetwork {
   final List<({String key, int member})> writes = [];
 
   @override
-  Future<void> writeDoc(String recordKey, int memberIndex, String json) {
+  Future<String?> writeDoc(String recordKey, int memberIndex, String json) {
     writes.add((key: recordKey, member: memberIndex));
     return super.writeDoc(recordKey, memberIndex, json);
   }
@@ -66,6 +66,7 @@ class GatedOpenNetwork extends FakeListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) {
     reads.update(recordKey, (n) => n + 1, ifAbsent: () => 1);
@@ -76,6 +77,7 @@ class GatedOpenNetwork extends FakeListNetwork {
       recordKey,
       memberCount,
       forceRefresh: forceRefresh,
+      verifyHeld: verifyHeld,
       onProgress: onProgress,
     );
   }
@@ -807,4 +809,33 @@ void main() {
       await bob.stopForegroundSync();
     },
   );
+
+  test('foreground sync heals a localDoc ahead of the dht copy', () async {
+    final dht = FakeDht();
+    final net = WriteRecordingNetwork(dht);
+    final repo = ListRepository(store: FakeListStore(), network: net);
+    await repo.load();
+    final list = await repo.createList('groceries');
+    final link = await repo.shareList(list);
+    // simulate a local edit saved on-device that never reached the dht.
+    final open = repo.open(list);
+    await open.open();
+    await settle();
+    await open.addItem('local only');
+    await settle();
+    open.dispose();
+    // roll the dht back to the initial title-only doc (before 'local only').
+    dht.writeDoc(
+      link.recordKey,
+      0,
+      '{"t":{"v":"groceries","t":[1,0,0]},"i":{}}',
+    );
+    net.writes.clear();
+
+    await repo.startForegroundSync();
+    await settle();
+    expect(net.writes, [(key: link.recordKey, member: 0)]);
+    expect(dht.readDocs(link.recordKey)[0], contains('local only'));
+    await repo.stopForegroundSync();
+  });
 }

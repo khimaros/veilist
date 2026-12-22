@@ -20,6 +20,7 @@ const String _kOwnerKey = 'VLD0:b3duZXIta2V5';
 // minimal routing context fake recording inspect and get calls.
 class _FakeRoutingContext implements VeilidRoutingContext {
   List<ValueSubkeyRange>? lastInspectedSubkeys;
+  List<ValueSubkeyRange>? lastWatchedSubkeys;
   int inspectCalls = 0;
   final List<({int subkey, bool forceRefresh})> gets = [];
   int inFlightGets = 0;
@@ -31,6 +32,15 @@ class _FakeRoutingContext implements VeilidRoutingContext {
   Map<int, int> localSeqs = {};
   Map<int, int> networkSeqs = {};
   Map<int, String> values = {};
+  ValueData? setResult;
+
+  @override
+  Future<ValueData?> setDHTValue(
+    RecordKey key,
+    int subkey,
+    Uint8List data, {
+    SetDHTValueOptions? options,
+  }) async => setResult;
 
   @override
   Future<DHTRecordDescriptor> openDHTRecord(
@@ -63,7 +73,10 @@ class _FakeRoutingContext implements VeilidRoutingContext {
     List<ValueSubkeyRange>? subkeys,
     Timestamp? expiration,
     int? count,
-  }) async => true;
+  }) async {
+    lastWatchedSubkeys = subkeys;
+    return true;
+  }
 
   @override
   Future<DHTRecordReport> inspectDHTRecord(
@@ -218,4 +231,67 @@ void main() {
       expect(async.pendingTimers, isEmpty);
     });
   });
+
+  test('openRecord watches only member data subkeys', () async {
+    final rc = _FakeRoutingContext();
+    final net = VeilidListNetwork(
+      VeilidService.instance,
+      routingContext: () => rc,
+    );
+
+    await net.openRecord(_kRecordKey, writer: _kWriterKey);
+
+    expect(rc.lastWatchedSubkeys, [
+      for (var i = 0; i < kMaxMembers; i++)
+        ValueSubkeyRange.single(memberDataSubkey(i)),
+    ]);
+  });
+
+  test(
+    'writeDoc returns conflicting network json when setDHTValue rejects',
+    () async {
+      final conflictJson = '{"i":{"a":{"p":{"v":true,"t":[1,0,0]}}}}';
+      final rc = _FakeRoutingContext()
+        ..setResult = ValueData(
+          seq: 2,
+          data: Uint8List.fromList(utf8.encode(conflictJson)),
+          writer: PublicKey.fromString(_kOwnerKey),
+        );
+      final net = VeilidListNetwork(
+        VeilidService.instance,
+        routingContext: () => rc,
+      );
+
+      final returned = await net.writeDoc(_kRecordKey, 0, '{"i":{}}');
+      expect(returned, conflictJson);
+
+      // returning our own bytes (majority win on split seq) is not a divergence.
+      final same = await net.writeDoc(_kRecordKey, 0, conflictJson);
+      expect(same, isNull);
+    },
+  );
+
+  test(
+    'verifyHeld refreshes held subkeys even when localSeq equals networkSeq',
+    () async {
+      final rc = _FakeRoutingContext()
+        ..localSeqs = {0: 3, 2: 1}
+        ..networkSeqs = {0: 3, 2: 1}
+        ..values = {0: '{"i":{}}', 2: '{"i":{}}'};
+      final net = VeilidListNetwork(
+        VeilidService.instance,
+        routingContext: () => rc,
+      );
+
+      await net.readDocs(
+        _kRecordKey,
+        kMaxMembers,
+        forceRefresh: true,
+        verifyHeld: true,
+      );
+
+      expect(rc.gets.where((g) => g.subkey == 0).single.forceRefresh, isTrue);
+      expect(rc.gets.where((g) => g.subkey == 2).single.forceRefresh, isTrue);
+    },
+  );
 }

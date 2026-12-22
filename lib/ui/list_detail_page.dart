@@ -113,7 +113,7 @@ class _ListDetailPageState extends State<ListDetailPage>
     // edits made by other devices while we were backgrounded are missed. force
     // a fresh read on resume to catch up.
     if (state == AppLifecycleState.resumed) {
-      unawaited(_open.refresh().catchError((Object _) {}));
+      unawaited(_open.refresh(verifyHeld: true).catchError((Object _) {}));
     }
   }
 

@@ -48,6 +48,15 @@ const Duration _kTickInterval = Duration(seconds: 3);
 /// without this a live view could stay stranded an edit behind forever.
 const int _kReconcileEveryTicks = 4;
 
+/// every Nth background reconcile forces a network fetch of all held member
+/// subkeys so same-sequence split values and stale inspect consensus heal
+/// without adding extra traffic to every 12s tick.
+const int _kDeepReconcileEvery = 3;
+
+/// bounded conflict-merge retries per write loop if setDHTValue reports a
+/// concurrent writer won the sequence.
+const int _kMaxConflictRetries = 3;
+
 class OpenList extends ChangeNotifier {
   OpenList({
     required this.local,
@@ -121,6 +130,7 @@ class OpenList extends ChangeNotifier {
   SyncStatus _sync = SyncStatus.offline;
   // ticks since the last network read started, whether or not it is still out.
   int _ticksSinceRead = 0;
+  int _reconcileCount = 0;
   bool _wasReady = false;
   // the running write loop (null when idle), and whether an edit arrived while
   // it was writing and so needs another pass. see _flush.
@@ -130,6 +140,7 @@ class OpenList extends ChangeNotifier {
   // asked for another read while it was out. see refresh.
   Future<void>? _reads;
   bool _readAgain = false;
+  bool _verifyAgain = false;
   bool _disposed = false;
   Timer? _syncTimer;
   VoidCallback? _onReadinessChanged;
@@ -290,7 +301,7 @@ class OpenList extends ChangeNotifier {
       // cached data (a list synced before) means we can show it and allow edits
       // immediately; a first-ever join with nothing cached waits for the sync.
       if (read.docs.isNotEmpty) _loadedFromCache = true;
-      if (_isWhole(read)) await _confirmMine();
+      if (_isWhole(read) && _publishPending) await _confirmMine();
       _changeSub = _net.changes
           .where((c) => c.recordKey == local.recordKey)
           .listen(_onRemoteChange);
@@ -330,8 +341,12 @@ class OpenList extends ChangeNotifier {
     // read is the re-read it would have started.
     _ticksSinceRead++;
     if (_reads != null) return;
-    if (!_liveSynced || _ticksSinceRead >= _kReconcileEveryTicks) {
+    if (!_liveSynced) {
       unawaited(refresh().catchError((Object _) {}));
+    } else if (_ticksSinceRead >= _kReconcileEveryTicks) {
+      _reconcileCount++;
+      final verify = _reconcileCount % _kDeepReconcileEvery == 0;
+      unawaited(refresh(verifyHeld: verify).catchError((Object _) {}));
     }
   }
 
@@ -342,7 +357,7 @@ class OpenList extends ChangeNotifier {
   void _resyncIfReconnected() {
     final ready = _net.isReady;
     if (ready && !_wasReady) {
-      unawaited(refresh().catchError((Object _) {}));
+      unawaited(refresh(verifyHeld: true).catchError((Object _) {}));
     } else if (!ready && awaitingInitialSync) {
       _notify();
     }
@@ -399,21 +414,25 @@ class OpenList extends ChangeNotifier {
   /// and stacking more reads of the same record onto a struggling node only
   /// makes each one slower. a call while a read is out (a reconnect, which may
   /// have happened after that read started) asks for one more pass instead.
-  Future<void> refresh() {
+  Future<void> refresh({bool verifyHeld = false}) {
     if (!_attached) return _attach();
     if (_reads != null) {
       _readAgain = true;
+      if (verifyHeld) _verifyAgain = true;
       return _reads!;
     }
-    return _reads = _readUntilQuiet();
+    return _reads = _readUntilQuiet(verifyHeld: verifyHeld);
   }
 
-  Future<void> _readUntilQuiet() async {
+  Future<void> _readUntilQuiet({bool verifyHeld = false}) async {
+    var verify = verifyHeld;
     try {
       do {
         _readAgain = false;
+        _verifyAgain = false;
         _ticksSinceRead = 0;
-        await _readOnce();
+        await _readOnce(verifyHeld: verify);
+        verify = _verifyAgain;
       } while (_readAgain && !_disposed);
     } finally {
       _reads = null;
@@ -427,25 +446,31 @@ class OpenList extends ChangeNotifier {
     if (!_liveSynced) _notify();
   }
 
-  Future<void> _readOnce() async {
+  Future<void> _readOnce({bool verifyHeld = false}) async {
     _readProgress = (stage: ReadStage.inspecting, fetched: 0, total: 0);
     if (!_liveSynced) _notify();
     final read = await _net.readDocs(
       local.recordKey,
       _memberCount,
       forceRefresh: true,
+      verifyHeld: verifyHeld,
       onProgress: _onReadProgress,
     );
+    MemberDoc? netMine;
+    var mineGrew = false;
     read.docs.forEach((i, json) {
-      // we are the sole authority for our own slot; a network read must not
-      // clobber our in-memory contribution, which may hold an edit that has not
-      // been flushed yet (e.g. a rename racing the open-time refresh). the one
-      // exception is a slot we have not loaded at all: then this read IS how we
-      // learn what is already published there, and merging cannot lose an edit.
-      if (i == local.memberIndex && _mineResolved) return;
-      _receive(i, json);
+      final incoming = _decodeDoc(json);
+      if (i == local.memberIndex) {
+        netMine = incoming;
+        if (_mergeDoc(i, incoming)) mineGrew = true;
+      } else {
+        _mergeDoc(i, incoming);
+      }
     });
     _refold();
+    if (mineGrew) {
+      onDocChanged?.call(jsonEncode(_mine.toJson()));
+    }
     // only a read that got EVERY member's subkey means the list is whole. a
     // partial read is a fragment - the remaining members' docs land over the
     // next few reads and visibly rewrite the list - so claiming "synced" here
@@ -454,23 +479,49 @@ class OpenList extends ChangeNotifier {
     if (_isWhole(read)) {
       _loadedFromCache = true;
       if (_net.isReady) _liveSynced = true;
-      unawaited(_confirmMine());
+      if (_publishPending) unawaited(_confirmMine());
       onContentRead?.call(digest);
+      // heal local-ahead state: if our own slot holds edits absent from the
+      // network copy (a lost write, close mid-write, offline edit reopened, or
+      // shared-slot merge), publish the merged superset so peers converge.
+      if (local.published &&
+          _mineResolved &&
+          _attached &&
+          _writes == null &&
+          !_disposed &&
+          _mine.hasNewerThan(netMine)) {
+        unawaited(_flush().catchError((Object _) {}));
+      }
     }
     _notify();
     unawaited(_updateSync());
   }
 
   void _onRemoteChange(DocChange c) {
-    // we are the sole authority for our own slot; ignore the watch echo of our
-    // own writes so a late echo cannot clobber a newer in-memory edit.
-    if (c.memberIndex == local.memberIndex) return;
-    _liveSynced = true; // data landed live from the network
-    _receive(c.memberIndex, c.json);
+    final incoming = _decodeDoc(c.json);
+    final grew = _mergeDoc(c.memberIndex, incoming);
+    final isMine = c.memberIndex == local.memberIndex;
+    // ignore a no-op watch echo of our own write so it cannot falsely mark an
+    // unread list as live-synced or trigger redundant rebuilds.
+    if (isMine && !grew && !_mine.hasNewerThan(incoming)) return;
+    if (!isMine || grew) _liveSynced = true;
     _refold();
-    onContentRead?.call(digest);
-    _notify();
-    unawaited(_updateSync());
+    if (isMine) {
+      if (grew) onDocChanged?.call(jsonEncode(_mine.toJson()));
+      if (local.published &&
+          _mineResolved &&
+          _attached &&
+          _writes == null &&
+          !_disposed &&
+          _mine.hasNewerThan(incoming)) {
+        unawaited(_flush().catchError((Object _) {}));
+      }
+    }
+    if (!isMine || grew) {
+      onContentRead?.call(digest);
+      _notify();
+      unawaited(_updateSync());
+    }
   }
 
   Future<void> addItem(String text) async {
@@ -554,6 +605,9 @@ class OpenList extends ChangeNotifier {
     // happens in practice.
     if (!_mineResolved || !_attached) {
       _publishPending = true;
+      if (!_mineResolved && _attached && _liveSynced) {
+        unawaited(_confirmMine());
+      }
       _notify();
       unawaited(_updateSync());
       return Future<void>.value();
@@ -568,14 +622,31 @@ class OpenList extends ChangeNotifier {
   }
 
   Future<void> _writeUntilQuiet() async {
+    var conflicts = 0;
     try {
       do {
         _writeAgain = false;
-        await _net.writeDoc(
+        final conflict = await _net.writeDoc(
           local.recordKey,
           local.memberIndex,
           jsonEncode(_mine.toJson()),
         );
+        if (conflict != null) {
+          final incoming = _decodeDoc(conflict);
+          final grew = _mergeDoc(local.memberIndex, incoming);
+          if (grew) {
+            _refold();
+            onDocChanged?.call(jsonEncode(_mine.toJson()));
+            _notify();
+          }
+          if (_mine.hasNewerThan(incoming) &&
+              conflicts < _kMaxConflictRetries) {
+            conflicts++;
+            _writeAgain = true;
+          }
+        } else {
+          conflicts = 0;
+        }
       } while (_writeAgain);
     } finally {
       _writes = null;
@@ -639,16 +710,20 @@ class OpenList extends ChangeNotifier {
   // again as reads alternate - the "bouncing" this fold exists to prevent.
   // observing the doc's timestamps also advances our clock past anything the
   // peer has done, so our next edit sorts after it however skewed the clocks.
-  void _receive(int member, String json) {
-    final incoming = MemberDoc.fromJson(
-      jsonDecode(json) as Map<String, dynamic>,
-    );
+  MemberDoc _decodeDoc(String json) =>
+      MemberDoc.fromJson(jsonDecode(json) as Map<String, dynamic>);
+
+  bool _receive(int member, String json) => _mergeDoc(member, _decodeDoc(json));
+
+  bool _mergeDoc(int member, MemberDoc incoming) {
     for (final ts in incoming.timestamps) {
       _clock.observe(ts);
     }
     final held = _docs[member];
+    final changed = held == null || incoming.hasNewerThan(held);
     _docs[member] = held == null ? incoming : held.mergedWith(incoming);
     if (member == local.memberIndex) _resolveMine();
+    return changed;
   }
 
   // ids are unique per device: member index + creation micros + a local seq

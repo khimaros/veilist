@@ -95,7 +95,6 @@
     }
 
     async function initVeilidWasm() {
-      splashLabel('starting veilid node...');
       // resolve the wasm glue against the document base (which honours
       // <base href>, just like flutter's own asset loader) so it works whether
       // the app is served at / or a sub-path like /list/. the glue then loads
@@ -107,11 +106,18 @@
       await veilid_flutter_module.initialize_veilid_wasm();
     }
 
+    // overlap the veilid wasm fetch + compilation with flutter engine init so
+    // cold startup on mobile browsers and safari does not pay them serially.
+    let wasmDone = false;
+    const wasmReady = initVeilidWasm().then(() => { wasmDone = true; });
+    wasmReady.catch(() => {});
+
     _flutter.loader.load({
       onEntrypointLoaded: async function (engineInitializer) {
         splashLabel('loading app...');
         const appRunner = await engineInitializer.initializeEngine();
-        await initVeilidWasm();
+        if (!wasmDone) splashLabel('starting veilid node...');
+        await wasmReady;
         await appRunner.runApp();
         document.getElementById('veilist-splash')?.remove();
       }

@@ -128,9 +128,12 @@ is a `VLD0:` typed key; `w` is the invitee's writer keypair; `m` is the member
 slot it occupies, so the joiner writes the right subkey without inspecting the
 schema.
 
-the share dialog renders the app link as a qr code, and the listing offers a
-camera scanner (`ui/scan_page.dart`) that reads one back, so joining a list can
-be a point-and-shoot rather than a copy-paste. camera capture has no
+the share dialog renders the https web link as the qr code and primary copy row
+(with the `veilist://` app link below it), so scanning from any phone camera
+opens either the installed app or the web fallback over https, and the listing
+offers a camera scanner (`ui/scan_page.dart`) that reads either form back, so
+joining a list can be a point-and-shoot rather than a copy-paste. camera capture
+has no
 standard-library route, so `qr_code_dart_scan` is the one plugin here (R10): it
 drives the flutter camera plugin and decodes in *pure dart* (a zxing port). the
 obvious alternative, mobile_scanner, decodes with google's ml kit, which ships
@@ -359,10 +362,21 @@ every list a member had only ever read go read-only offline: they hold no
 for it, so the whole list refused to be touched - against R12, and reported from
 real use (ROADMAP phase 27). an edit now always lands: folded, on screen, and
 saved to `localDoc`. `_flush` sets `_publishPending` instead of writing, and
-`_resolveMine` releases it once a read accounts for the slot. that read merges
-whatever was published there into our doc on the way in, so the write that
-finally goes out is a superset of both - which matters because a non-creator who
-re-shares hands out their own slot, so two devices can genuinely be writing one.
+`_confirmMine` runs lazily on the first edit rather than on every read-only open
+(avoiding an 8-15s 20-peer empty-slot fanout for viewers who never edit).
+`_resolveMine` releases the publish once a read accounts for the slot. that read
+merges whatever was published there into our doc on the way in, so the write
+that finally goes out is a superset of both - which matters because a
+non-creator who re-shares (or opening the same link on two devices) shares one
+slot, so two devices can genuinely be writing it.
+
+for the same reason `OpenList` merges incoming reads and watch events for its
+own `local.memberIndex` rather than ignoring them (per-field LWW merge by
+greatest `LogicalTs` can never step a newer in-memory edit backwards), and
+automatically re-publishes when a whole read or shared-slot update shows local
+state is strictly ahead of the dht copy (healing lost writes, closes mid-write,
+offline edits reopened later, or evicted records). `ListRepository._syncOnce`
+performs the same merge and local-ahead self-heal during foreground sync.
 
 ## staying in sync while open and in the roster
 
@@ -404,10 +418,10 @@ pause as a pass.
 a live watch update usually carries the changed member's new doc inline, but
 veilid coalesces several subkey changes made within one flush window (two members
 editing at once) into a single value-change with no inline value, expecting the
-reader to re-read. `VeilidListNetwork.changes` fetches the changed subkeys in
-that case rather than dropping the update; dropping it left a concurrent edit
-(e.g. one member marking an item active while another edited) invisible until
-veilid's ~30s fallback change-inspection.
+reader to re-read. `VeilidListNetwork.openRecord` narrows `watchDHTValues` to
+the 16 even member data subkeys (`_kMemberDataSubkeys`), and
+`VeilidListNetwork.changes` fetches coalesced subkeys in parallel (and re-arms
+expired watches when `count == 0`) rather than serially or dropping the update.
 
 a read can also come back *incomplete*: veilid's network inspect returns
 TryAgain until a freshly opened record is reachable (the layer then falls back to
@@ -422,11 +436,21 @@ has forgotten still reads back from this node instead of coming back empty.
 data subkeys (`0, 2, ..., 30`), compares `localSeqs` against `networkSeqs` so
 subkeys already current on disk are read locally without a network fanout,
 fetches stale subkeys concurrently via `Future.wait`, and coalesces overlapping
-forced reads of the same record into a single inspect + fetch pass. while an
+forced reads of the same record into a single inspect + fetch pass. on
+reconnect, app resume, and every third background reconcile, `OpenList` passes
+`verifyHeld: true` so held slots are refreshed directly from the network even
+when `localSeq == networkSeq` (catching same-sequence split values and lagging
+inspect consensus). while an
 `OpenList` is active on a record, `ListRepository._syncOnce` keeps its watch
 reference open and skips its own forced read because `OpenList` already
 refreshes on open/reconnect and reports folded titles and content digests back
-to the roster. without the `complete` distinction a joiner declared
+to the roster. on web, roster sync concurrency is capped lower
+(`kForegroundSyncConcurrencyWeb = 2`) so a browser node's single relay and
+safari's wss connection pool are not saturated, and `web/index.html` starts
+fetching and compiling the veilid wasm blob in parallel with flutter engine
+initialization. opening a link from the ui or deep-link handler calls
+`joinList(warm: false)` to navigate straight into `ListDetailPage` without
+blocking on a throwaway open/close cycle. without the `complete` distinction a joiner declared
 itself synced on the first fragment and then visibly rewrote the list as the
 remaining members' docs arrived - which reads as the app replaying history, when
 it is really the fold gaining one member at a time. a first-ever join also keeps
@@ -437,14 +461,18 @@ writes go out one at a time. veilid stamps a write with the sequence number of
 the value the writer held when the write *started*, and the dht keeps the first
 value it receives at a given sequence - so two overlapping writes to one subkey
 both go out at the same sequence and the later one is discarded, however much
-newer, with no error and no retry. three quick taps did exactly that. `_flush`
-therefore keeps a single write loop: an edit made while a write is in flight
-sets a flag instead of starting its own write, and the loop re-sends the doc
-when the current write lands. coalescing is safe because each write carries the
-whole member doc, so the latest send subsumes every skipped one. for the same
-reason `OpenList.dispose` defers `closeRecord` until that loop drains: a write
-issued after the record closes is rejected outright, and leaving a list straight
-after an edit is ordinary use.
+newer. when `setDHTValue` detects a newer sequence or conflicting value on the
+network, it returns that winning `ValueData` and updates the local sequence
+number; `VeilidListNetwork.writeDoc` surfaces any divergent network doc back to
+`OpenList._writeUntilQuiet`, which merges it into `_mine`, persists the union,
+and retries at the incremented sequence (bounded by `_kMaxConflictRetries`).
+`_flush` therefore keeps a single write loop: an edit made while a write is in
+flight sets a flag instead of starting its own write, and the loop re-sends the
+doc when the current write lands. coalescing is safe because each write carries
+the whole member doc, so the latest send subsumes every skipped one. for the
+same reason `OpenList.dispose` defers `closeRecord` until that loop drains: a
+write issued after the record closes is rejected outright, and leaving a list
+straight after an edit is ordinary use.
 
 the same staleness applies to lists you have not opened. while the app is
 foregrounded, `ListRepository` keeps one watch per roster list (via

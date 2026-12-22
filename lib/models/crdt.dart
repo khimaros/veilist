@@ -110,6 +110,13 @@ class Lww<T> {
     if (b == null) return a;
     return b.ts > a.ts ? b : a;
   }
+
+  /// true when [a] holds a value strictly newer than (or absent from) [b].
+  static bool isAhead<T>(Lww<T>? a, Lww<T>? b) {
+    if (a == null) return false;
+    if (b == null) return true;
+    return a.ts > b.ts;
+  }
 }
 
 /// one member's assertions about one item. each field is independent so
@@ -129,6 +136,13 @@ class ItemAssertion {
     state: Lww.pick(state, o.state),
     order: Lww.pick(order, o.order),
   );
+
+  /// true if any field in this assertion is strictly newer than in [o].
+  bool hasNewerThan(ItemAssertion? o) =>
+      Lww.isAhead(present, o?.present) ||
+      Lww.isAhead(text, o?.text) ||
+      Lww.isAhead(state, o?.state) ||
+      Lww.isAhead(order, o?.order);
 
   Iterable<LogicalTs> get timestamps => [
     for (final f in [present, text, state, order])
@@ -199,6 +213,15 @@ class Contribution {
       merged[id] = cur == null ? a : cur.mergedWith(a);
     });
     return Contribution(merged);
+  }
+
+  /// true if any item field here is strictly newer than (or absent from) [o].
+  bool hasNewerThan(Contribution? o) {
+    final other = o?.items;
+    for (final entry in items.entries) {
+      if (entry.value.hasNewerThan(other?[entry.key])) return true;
+    }
+    return false;
   }
 
   Iterable<LogicalTs> get timestamps =>

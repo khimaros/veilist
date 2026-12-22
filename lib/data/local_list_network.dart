@@ -43,6 +43,7 @@ class LocalListNetwork implements ListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async =>
       (docs: _doc == null ? const <int, String>{} : {0: _doc!}, complete: true);
@@ -52,9 +53,14 @@ class LocalListNetwork implements ListNetwork {
       memberIndex == 0 ? _doc : null;
 
   @override
-  Future<void> writeDoc(String recordKey, int memberIndex, String json) async {
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
     _doc = json;
     onWrite(json);
+    return null;
   }
 
   @override

@@ -3,6 +3,7 @@
 // widget/integration tests run against an in-memory fake while production uses
 // veilid dht records (see DESIGN.md).
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -76,6 +77,7 @@ abstract class ListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   });
 
@@ -84,7 +86,10 @@ abstract class ListNetwork {
   /// to publish over: see OpenList._confirmMine.
   Future<String?> readMemberDoc(String recordKey, int memberIndex);
 
-  Future<void> writeDoc(String recordKey, int memberIndex, String json);
+  /// write [memberIndex]'s doc to [recordKey]. returns null when the write was
+  /// accepted (or queued offline), or the network's winning doc json when the
+  /// dht held a newer sequence or a conflicting value at the same sequence.
+  Future<String?> writeDoc(String recordKey, int memberIndex, String json);
 
   /// changes from all open records; consumers filter by record key.
   Stream<DocChange> get changes;
@@ -165,8 +170,8 @@ class VeilidListNetwork implements ListNetwork {
       // hits this every time, so retry rather than give up (which would leave
       // us with zero members and read nothing).
       final desc = await _openWithRetry(key, kp);
-      // watch every subkey so any member's edits push a change to us.
-      await _rc.watchDHTValues(key);
+      // watch only the even member data subkeys we actually write to.
+      await _rc.watchDHTValues(key, subkeys: _kMemberDataSubkeys);
       final schema = desc.schema;
       final count = schema is DHTSchemaSMPL ? schema.members.length : 0;
       debugPrint('VEILIST_OPEN members=$count schema=${schema.runtimeType}');
@@ -194,6 +199,7 @@ class VeilidListNetwork implements ListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async {
     if (!forceRefresh) {
@@ -201,19 +207,21 @@ class VeilidListNetwork implements ListNetwork {
         recordKey,
         memberCount,
         forceRefresh: false,
+        verifyHeld: false,
         onProgress: onProgress,
       );
     }
     final existing = _inFlightReads[recordKey];
-    if (existing != null) {
+    if (existing != null && (existing.verifyHeld || !verifyHeld)) {
       existing.attach(onProgress);
       return _sliceDocs(await existing.future!, memberCount);
     }
-    final flight = _InFlightRead()..attach(onProgress);
+    final flight = _InFlightRead(verifyHeld: verifyHeld)..attach(onProgress);
     final future = _readDocsOnce(
       recordKey,
       kMaxMembers,
       forceRefresh: true,
+      verifyHeld: verifyHeld,
       onProgress: flight.emit,
     );
     flight.future = future;
@@ -221,7 +229,9 @@ class VeilidListNetwork implements ListNetwork {
     try {
       return _sliceDocs(await future, memberCount);
     } finally {
-      _inFlightReads.remove(recordKey);
+      if (identical(_inFlightReads[recordKey], flight)) {
+        _inFlightReads.remove(recordKey);
+      }
     }
   }
 
@@ -240,6 +250,7 @@ class VeilidListNetwork implements ListNetwork {
     String recordKey,
     int memberCount, {
     required bool forceRefresh,
+    required bool verifyHeld,
     ReadProgressCallback? onProgress,
   }) async {
     final key = RecordKey.fromString(recordKey);
@@ -266,12 +277,13 @@ class VeilidListNetwork implements ListNetwork {
       held: held,
       populated: populated,
       forceRefresh: forceRefresh,
+      verifyHeld: verifyHeld,
       onProgress: onProgress,
     );
     final complete = completeInspect && fetched.complete;
     debugPrint(
       'VEILIST_READ ${_short(recordKey)} force=$forceRefresh '
-      'docs=${fetched.docs.length} complete=$complete '
+      'verify=$verifyHeld docs=${fetched.docs.length} complete=$complete '
       'local=${populated.local.length} '
       'network=${populated.fromNetwork ? populated.network.length : '-'} '
       'ms=${watch.elapsedMilliseconds}',
@@ -279,18 +291,22 @@ class VeilidListNetwork implements ListNetwork {
     return (docs: fetched.docs, complete: complete);
   }
 
-  // fetch every held member slot in parallel, hitting the network only for
-  // subkeys whose network sequence moved past what this node already holds.
+  // fetch every held member slot in parallel. normally hits the network only
+  // for subkeys whose network sequence moved past what this node holds;
+  // [verifyHeld] forces a network fetch of all held slots to detect same-seq
+  // split values and lagging inspect consensus.
   Future<DocsRead> _fetchHeldDocs(
     RecordKey key,
     int memberCount, {
     required Set<int> held,
     required _SubkeySeqs populated,
     required bool forceRefresh,
+    required bool verifyHeld,
     ReadProgressCallback? onProgress,
   }) async {
     bool needsNetwork(int sk) {
       if (!forceRefresh || !populated.fromNetwork) return false;
+      if (verifyHeld) return true;
       final netSeq = populated.network[sk];
       if (netSeq == null) return false;
       final localSeq = populated.local[sk];
@@ -397,18 +413,25 @@ class VeilidListNetwork implements ListNetwork {
   }
 
   @override
-  Future<void> writeDoc(String recordKey, int memberIndex, String json) async {
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
     final key = RecordKey.fromString(recordKey);
     final watch = Stopwatch()..start();
-    await _rc.setDHTValue(
+    final conflict = await _rc.setDHTValue(
       key,
       memberDataSubkey(memberIndex),
       Uint8List.fromList(utf8.encode(json)),
     );
+    final conflictJson = conflict == null ? null : utf8.decode(conflict.data);
+    final diverged = conflictJson != null && conflictJson != json;
     debugPrint(
       'VEILIST_WRITE ${_short(recordKey)} member=$memberIndex '
-      'ms=${watch.elapsedMilliseconds}',
+      'conflict=$diverged ms=${watch.elapsedMilliseconds}',
     );
+    return diverged ? conflictJson : null;
   }
 
   @override
@@ -419,34 +442,61 @@ class VeilidListNetwork implements ListNetwork {
   // value inline only for a single-subkey change; when it coalesces several
   // subkeys changed within one flush window (two members editing at once) it
   // sends no inline value and expects the reader to re-read the range. fetch
-  // those subkeys ourselves rather than dropping the update - dropping it left a
-  // concurrent edit invisible until veilid's ~30s fallback inspection.
+  // those subkeys in parallel rather than serially or dropping the update.
   Stream<DocChange> _toChanges(VeilidUpdateValueChange u) async* {
     final key = u.key;
+    final keyStr = key.toString();
+    if (u.count == 0 && _openRefs.containsKey(keyStr)) {
+      unawaited(
+        _rc
+            .watchDHTValues(key, subkeys: _kMemberDataSubkeys)
+            .catchError((_) => false),
+      );
+    }
     final inline = u.value?.data;
-    for (final range in u.subkeys) {
-      for (var sk = range.low; sk <= range.high; sk++) {
-        if (sk % kSubkeysPerMember != 0) continue;
-        var data = inline;
-        if (data == null) {
-          try {
-            data = (await _rc.getDHTValue(key, sk, forceRefresh: true))?.data;
-          } on VeilidAPIExceptionTryAgain {
-            // transient; retried on the next update or a periodic refresh.
-          }
+    final subkeys = [
+      for (final range in u.subkeys)
+        for (var sk = range.low; sk <= range.high; sk++)
+          if (sk % kSubkeysPerMember == 0) sk,
+    ];
+    if (subkeys.isEmpty) return;
+    if (inline != null) {
+      final decoded = utf8.decode(inline);
+      for (final sk in subkeys) {
+        debugPrint(
+          'VEILIST_CHANGE ${_short(keyStr)} '
+          'member=${sk ~/ kSubkeysPerMember} inline=true got=true',
+        );
+        yield (
+          recordKey: keyStr,
+          memberIndex: sk ~/ kSubkeysPerMember,
+          json: decoded,
+        );
+      }
+      return;
+    }
+    final fetched = await Future.wait(
+      subkeys.map((sk) async {
+        Uint8List? data;
+        try {
+          data = (await _rc.getDHTValue(key, sk, forceRefresh: true))?.data;
+        } on VeilidAPIExceptionTryAgain {
+          // transient; retried on the next update or a periodic refresh.
         }
         debugPrint(
-          'VEILIST_CHANGE ${_short(key.toString())} '
-          'member=${sk ~/ kSubkeysPerMember} inline=${inline != null} '
-          'got=${data != null}',
+          'VEILIST_CHANGE ${_short(keyStr)} '
+          'member=${sk ~/ kSubkeysPerMember} inline=false got=${data != null}',
         );
-        if (data != null) {
-          yield (
-            recordKey: key.toString(),
-            memberIndex: sk ~/ kSubkeysPerMember,
-            json: utf8.decode(data),
-          );
-        }
+        return (sk: sk, data: data);
+      }),
+    );
+    for (final entry in fetched) {
+      if (entry.data != null) {
+        yield (
+          recordKey: keyStr,
+          memberIndex: entry.sk ~/ kSubkeysPerMember,
+          json: utf8.decode(entry.data!),
+        );
       }
     }
   }
@@ -487,6 +537,9 @@ class VeilidListNetwork implements ListNetwork {
 }
 
 class _InFlightRead {
+  _InFlightRead({required this.verifyHeld});
+
+  final bool verifyHeld;
   Future<DocsRead>? future;
   final List<ReadProgressCallback> _listeners = [];
   ReadProgress? _latest;

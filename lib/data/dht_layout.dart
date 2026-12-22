@@ -39,6 +39,12 @@ class MemberDoc {
     contribution: contribution.mergedWith(o.contribution),
   );
 
+  /// true if this doc holds any title or item assertion strictly newer than
+  /// (or absent from) [o].
+  bool hasNewerThan(MemberDoc? o) =>
+      Lww.isAhead(title, o?.title) ||
+      contribution.hasNewerThan(o?.contribution);
+
   /// every timestamp in this doc, for advancing a [HybridClock] past what we
   /// have seen from other devices.
   Iterable<LogicalTs> get timestamps => [

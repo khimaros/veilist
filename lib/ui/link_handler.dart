@@ -44,7 +44,7 @@ class LinkHandler {
   /// the listing underneath - so it uses a zero-duration transition; live links
   /// animate in over whatever is already on screen.
   Future<void> open(ShareLink link, {bool animate = true}) async {
-    final local = await repository.joinList(link);
+    final local = await repository.joinList(link, warm: false);
     final nav = navigatorKey.currentState;
     if (nav == null) return;
     final page = ListDetailPage(repository: repository, local: local);

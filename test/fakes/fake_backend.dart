@@ -96,6 +96,7 @@ class FakeListNetwork implements ListNetwork {
     String recordKey,
     int memberCount, {
     bool forceRefresh = false,
+    bool verifyHeld = false,
     ReadProgressCallback? onProgress,
   }) async => (docs: dht.readDocs(recordKey), complete: true);
 
@@ -104,8 +105,14 @@ class FakeListNetwork implements ListNetwork {
       dht.readDocs(recordKey)[memberIndex];
 
   @override
-  Future<void> writeDoc(String recordKey, int memberIndex, String json) async =>
-      dht.writeDoc(recordKey, memberIndex, json);
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
+    dht.writeDoc(recordKey, memberIndex, json);
+    return null;
+  }
 
   @override
   Stream<DocChange> get changes => dht.changes;
