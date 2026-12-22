@@ -16,6 +16,7 @@ class LocalList {
     this.republishedAt = 0,
     this.contentDigest,
     this.seenDigest,
+    this.knownMembers = 0,
     List<String>? memberPool,
     Set<int>? assignedSlots,
   }) : memberPool = memberPool ?? const [],
@@ -69,6 +70,20 @@ class LocalList {
   /// true when the list has changed since this device last showed it.
   bool get hasUpdates => contentDigest != null && contentDigest != seenDigest;
 
+  /// highest distinct member count observed in this record's docs.
+  int knownMembers;
+
+  /// true once the list has been published/shared beyond this device (R15).
+  bool get isShared => published;
+
+  /// participant count surfaced in the listing and share affordance (R15).
+  int get participantCount {
+    if (!published) return 1;
+    var n = assignedSlots.length;
+    if (knownMembers > n) n = knownMembers;
+    return n < 2 ? 2 : n;
+  }
+
   /// creator only: every member slot's keypair, indexed by slot. empty until
   /// the list is published.
   List<String> memberPool;
@@ -88,6 +103,7 @@ class LocalList {
     'republishedAt': republishedAt,
     if (contentDigest != null) 'contentDigest': contentDigest,
     if (seenDigest != null) 'seenDigest': seenDigest,
+    if (knownMembers > 0) 'knownMembers': knownMembers,
     if (isOwner) 'memberPool': memberPool,
     if (isOwner) 'assignedSlots': assignedSlots.toList(),
   };
@@ -105,6 +121,7 @@ class LocalList {
     republishedAt: j['republishedAt'] as int? ?? 0,
     contentDigest: j['contentDigest'] as String?,
     seenDigest: j['seenDigest'] as String?,
+    knownMembers: j['knownMembers'] as int? ?? 0,
     memberPool: (j['memberPool'] as List?)?.map((e) => e as String).toList(),
     assignedSlots: (j['assignedSlots'] as List?)?.map((e) => e as int).toSet(),
   );

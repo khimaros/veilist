@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:veilist/data/dht_layout.dart';
 import 'package:veilist/models/crdt.dart';
 import 'package:veilist/models/item_state.dart';
 
@@ -196,6 +197,99 @@ void main() {
         foldDigest(foldList([joined])),
         isNot(foldDigest(foldList([split]))),
       );
+    });
+  });
+
+  group('MemberDoc.compact', () {
+    const day = Duration(days: 1);
+    final now = const Duration(days: 30).inMicroseconds;
+
+    test('strips dead text/state/order fields from tombstones immediately', () {
+      final recent = LogicalTs(now - day.inMicroseconds, 0);
+      final doc = MemberDoc(
+        contribution: Contribution()
+          ..addItem('a', 'milk', recent)
+          ..setState('a', ItemState.complete, recent)
+          ..removeItem('a', LogicalTs(recent.micros + 1, 0)),
+      );
+      final res = doc.compact(allDocs: {0: doc}, selfMember: 0, nowMicros: now);
+      expect(res.changed, isTrue);
+      final a = res.doc.contribution.items['a']!;
+      expect(a.present?.value, isFalse);
+      expect(a.text, isNull);
+      expect(a.state, isNull);
+      expect(a.order, isNull);
+    });
+
+    test('prunes old tombstones only when no other member asserts present', () {
+      final old = LogicalTs(now - (day * 10).inMicroseconds, 0);
+      final peerOld = LogicalTs(now - (day * 11).inMicroseconds, 1);
+      final mine = MemberDoc(
+        contribution: Contribution()
+          ..removeItem('solo', old)
+          ..removeItem('peer_created', old),
+      );
+      final peer = MemberDoc(
+        contribution: Contribution()
+          ..addItem('peer_created', 'still in peer doc', peerOld),
+      );
+
+      final res = mine.compact(
+        allDocs: {0: mine, 1: peer},
+        selfMember: 0,
+        nowMicros: now,
+      );
+      expect(res.doc.contribution.items.containsKey('solo'), isFalse);
+      expect(
+        res.doc.contribution.items['peer_created']?.present?.value,
+        isFalse,
+        reason: 'must keep tombstone while peer still asserts present: true',
+      );
+    });
+
+    test(
+      'drops losing present:true and orphan fields for peer-deleted items',
+      () {
+        final t1 = LogicalTs(now - day.inMicroseconds, 0);
+        final t2 = LogicalTs(t1.micros + 10, 1);
+        final alice = MemberDoc(
+          contribution: Contribution()
+            ..addItem('x', 'eggs', t1)
+            ..setOrder('orphan', 5, t1),
+        );
+        final bob = MemberDoc(
+          contribution: Contribution()..removeItem('x', t2),
+        );
+
+        final res = alice.compact(
+          allDocs: {0: alice, 1: bob},
+          selfMember: 0,
+          nowMicros: now,
+        );
+        expect(res.doc.contribution.items, isEmpty);
+      },
+    );
+
+    test('enforces byte budget by pruning oldest safe tombstones first', () {
+      final c = Contribution()..addItem('live', 'keep me', LogicalTs(now, 0));
+      for (var i = 0; i < 60; i++) {
+        final t = LogicalTs(now - (60 - i) * 1000, 0);
+        c.removeItem('dead-$i', t);
+      }
+      final doc = MemberDoc(contribution: c);
+      final res = doc.compact(
+        allDocs: {0: doc},
+        selfMember: 0,
+        nowMicros: now,
+        maxBytes: 1200,
+      );
+      expect(
+        utf8.encode(jsonEncode(res.doc.toJson())).length,
+        lessThanOrEqualTo(1200),
+      );
+      expect(res.doc.contribution.items.containsKey('live'), isTrue);
+      // newest tombstone survives longer than oldest.
+      expect(res.doc.contribution.items.containsKey('dead-0'), isFalse);
     });
   });
 }

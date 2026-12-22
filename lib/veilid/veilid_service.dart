@@ -99,6 +99,8 @@ class VeilidService extends ChangeNotifier {
 
   // dht watch notifications, rebroadcast for the list repository to fold live.
   final _valueChanges = StreamController<VeilidUpdateValueChange>.broadcast();
+  final _appMessages = StreamController<VeilidAppMessage>.broadcast();
+  final _routeChanges = StreamController<VeilidUpdateRouteChange>.broadcast();
 
   VeilidPhase get phase => _phase;
   AttachmentState get attachment => _attachment;
@@ -140,6 +142,8 @@ class VeilidService extends ChangeNotifier {
   }
 
   Stream<VeilidUpdateValueChange> get valueChanges => _valueChanges.stream;
+  Stream<VeilidAppMessage> get appMessages => _appMessages.stream;
+  Stream<VeilidUpdateRouteChange> get routeChanges => _routeChanges.stream;
 
   /// start the node and attach to the network. idempotent.
   Future<void> startup() async {
@@ -305,6 +309,10 @@ class VeilidService extends ChangeNotifier {
         }
       case VeilidUpdateValueChange():
         _valueChanges.add(update);
+      case VeilidAppMessage():
+        _appMessages.add(update);
+      case VeilidUpdateRouteChange():
+        _routeChanges.add(update);
       case VeilidLog():
         debugPrint('veilid[${update.logLevel.name}]: ${update.message}');
       default:
@@ -354,6 +362,8 @@ class VeilidService extends ChangeNotifier {
   @override
   void dispose() {
     _valueChanges.close();
+    _appMessages.close();
+    _routeChanges.close();
     super.dispose();
   }
 }

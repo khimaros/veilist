@@ -33,6 +33,23 @@ class LocalListNetwork implements ListNetwork {
   @override
   Stream<DocChange> get changes => const Stream<DocChange>.empty();
 
+  @override
+  Stream<PeerMessage> get peerMessages => const Stream<PeerMessage>.empty();
+
+  @override
+  Future<String?> announceRoute(String recordKey, int memberIndex) async =>
+      null;
+
+  @override
+  Future<Map<int, String>> readPeerRoutes(
+    String recordKey,
+    Iterable<int> memberIndices,
+  ) async => const {};
+
+  @override
+  Future<bool> sendPeerMessage(String routeBlob, PeerMessage message) async =>
+      false;
+
   // the creator is the sole member; the doc always lives at subkey 0.
   @override
   Future<int> openRecord(String recordKey, {required String writer}) async => 1;

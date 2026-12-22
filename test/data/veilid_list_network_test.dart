@@ -22,6 +22,9 @@ class _FakeRoutingContext implements VeilidRoutingContext {
   List<ValueSubkeyRange>? lastInspectedSubkeys;
   List<ValueSubkeyRange>? lastWatchedSubkeys;
   int inspectCalls = 0;
+  int openCalls = 0;
+  int closeCalls = 0;
+  Completer<void>? openGate;
   final List<({int subkey, bool forceRefresh})> gets = [];
   int inFlightGets = 0;
   int maxInFlightGets = 0;
@@ -33,6 +36,9 @@ class _FakeRoutingContext implements VeilidRoutingContext {
   Map<int, int> networkSeqs = {};
   Map<int, String> values = {};
   ValueData? setResult;
+  final List<({int subkey, Uint8List data})> sets = [];
+  final List<({Target target, Uint8List message})> sentMessages = [];
+  bool failAppMessage = false;
 
   @override
   Future<ValueData?> setDHTValue(
@@ -40,7 +46,18 @@ class _FakeRoutingContext implements VeilidRoutingContext {
     int subkey,
     Uint8List data, {
     SetDHTValueOptions? options,
-  }) async => setResult;
+  }) async {
+    sets.add((subkey: subkey, data: data));
+    return setResult;
+  }
+
+  @override
+  Future<void> appMessage(Target target, Uint8List message) async {
+    if (failAppMessage) {
+      throw const VeilidAPIExceptionNoConnection('dead route');
+    }
+    sentMessages.add((target: target, message: message));
+  }
 
   @override
   Future<DHTRecordDescriptor> openDHTRecord(
@@ -51,6 +68,8 @@ class _FakeRoutingContext implements VeilidRoutingContext {
     if (failOpenWithTryAgain) {
       throw const VeilidAPIExceptionTryAgain('offline');
     }
+    openCalls++;
+    await openGate?.future;
     return DHTRecordDescriptor(
       key: key,
       owner: PublicKey.fromString(_kOwnerKey),
@@ -135,7 +154,9 @@ class _FakeRoutingContext implements VeilidRoutingContext {
   }
 
   @override
-  Future<void> closeDHTRecord(RecordKey key) async {}
+  Future<void> closeDHTRecord(RecordKey key) async {
+    closeCalls++;
+  }
 
   @override
   Object? noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -292,6 +313,94 @@ void main() {
 
       expect(rc.gets.where((g) => g.subkey == 0).single.forceRefresh, isTrue);
       expect(rc.gets.where((g) => g.subkey == 2).single.forceRefresh, isTrue);
+    },
+  );
+
+  test(
+    'concurrent openRecord calls coalesce and keep accurate refcount',
+    () async {
+      final gate = Completer<void>();
+      final rc = _FakeRoutingContext()..openGate = gate;
+      final net = VeilidListNetwork(
+        VeilidService.instance,
+        routingContext: () => rc,
+      );
+
+      final a = net.openRecord(_kRecordKey, writer: _kWriterKey);
+      final b = net.openRecord(_kRecordKey, writer: _kWriterKey);
+      await Future<void>.delayed(Duration.zero);
+      gate.complete();
+      await Future.wait([a, b]);
+
+      expect(rc.openCalls, 1);
+      await net.closeRecord(_kRecordKey);
+      expect(rc.closeCalls, 0, reason: 'second holder still holds a ref');
+      await net.closeRecord(_kRecordKey);
+      expect(rc.closeCalls, 1);
+    },
+  );
+
+  test(
+    'announceRoute shares one private route across records and cleans up dead routes',
+    () async {
+      final rc = _FakeRoutingContext();
+      var allocs = 0;
+      var imports = 0;
+      final released = <String>[];
+      final appMsgs = StreamController<VeilidAppMessage>.broadcast();
+      final routeChanges =
+          StreamController<VeilidUpdateRouteChange>.broadcast();
+      final net = VeilidListNetwork(
+        VeilidService.instance,
+        routingContext: () => rc,
+        newPrivateRoute: () async {
+          allocs++;
+          return RouteBlob(
+            routeId: RouteId.fromString('VLD0:cm91dGUtbG9jYWw'),
+            blob: Uint8List.fromList([1, 2, 3, 4]),
+          );
+        },
+        importRemotePrivateRoute: (blob) async {
+          imports++;
+          return RouteId.fromString('VLD0:cm91dGUtcmVtb3Rl');
+        },
+        releasePrivateRoute: (id) async => released.add(id.toString()),
+        appMessages: appMsgs.stream,
+        routeChanges: routeChanges.stream,
+      );
+
+      await net.openRecord(_kRecordKey, writer: _kWriterKey);
+      final b1 = await net.announceRoute(_kRecordKey, 0);
+      final b2 = await net.announceRoute(_kRecordKey, 0);
+      expect(b1, isNotNull);
+      expect(b2, b1);
+      expect(allocs, 1, reason: 'must allocate only one shared private route');
+      // second announce for same record+member must not rewrite dht subkey.
+      expect(rc.sets.where((s) => s.subkey == memberRouteSubkey(0)).length, 1);
+
+      // sendPeerMessage caches imported remote route and releases it on failure.
+      final msg = (
+        recordKey: _kRecordKey,
+        memberIndex: 0,
+        docJson: '{"i":{}}',
+        routeBlob: b1,
+        digest: 'abc',
+      );
+      expect(await net.sendPeerMessage('AQIDBA', msg), isTrue);
+      expect(await net.sendPeerMessage('AQIDBA', msg), isTrue);
+      expect(imports, 1);
+      expect(rc.sentMessages.length, 2);
+
+      rc.failAppMessage = true;
+      expect(await net.sendPeerMessage('AQIDBA', msg), isFalse);
+      expect(released, contains('VLD0:cm91dGUtcmVtb3Rl'));
+
+      // closing last open record releases the shared local route.
+      await net.closeRecord(_kRecordKey);
+      expect(released, contains('VLD0:cm91dGUtbG9jYWw'));
+
+      await appMsgs.close();
+      await routeChanges.close();
     },
   );
 }

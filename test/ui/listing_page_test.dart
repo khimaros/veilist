@@ -71,4 +71,30 @@ void main() {
     expect(find.byKey(const Key('unread')), findsNothing);
     expect(list.hasUpdates, isFalse);
   });
+
+  // R15: a list you shared must show as shared (with participant count and
+  // group icon) rather than still reading as private / just for you.
+  testWidgets('shared list updates icon and subtitle with member count (R15)', (
+    tester,
+  ) async {
+    final repo = _repo();
+    await repo.load();
+    final list = await repo.createList('groceries');
+
+    await tester.pumpWidget(MaterialApp(home: ListingPage(repository: repo)));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.edit_note), findsOneWidget);
+    expect(find.byIcon(Icons.group), findsNothing);
+    expect(find.text('just you'), findsOneWidget);
+
+    await repo.shareList(list);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.group), findsOneWidget);
+    expect(find.byIcon(Icons.edit_note), findsNothing);
+    expect(find.text('shared - 2 members'), findsOneWidget);
+
+    await repo.shareList(list);
+    await tester.pumpAndSettle();
+    expect(find.text('shared - 3 members'), findsOneWidget);
+  });
 }

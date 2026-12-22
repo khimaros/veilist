@@ -39,4 +39,13 @@ void main() {
   test('a link missing the writer parses to null', () {
     expect(ShareLink.tryParse(Uri.parse('veilist://l/KEY?m=1')), isNull);
   });
+
+  test('relative route and double-encoded web fragments parse cleanly', () {
+    // flutter web's didPushRouteInformation hands over the fragment as a
+    // relative `/l/...` route, and messaging apps on iOS can double-encode `%3A`.
+    final web = link.toWebUri();
+    expectRoundTrip(Uri.parse(web.fragment));
+    final doubleEncoded = Uri.parse(web.toString().replaceAll('%3A', '%253A'));
+    expectRoundTrip(doubleEncoded);
+  });
 }

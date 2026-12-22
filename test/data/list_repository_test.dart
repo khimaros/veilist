@@ -838,4 +838,50 @@ void main() {
     expect(dht.readDocs(link.recordKey)[0], contains('local only'));
     await repo.stopForegroundSync();
   });
+
+  test(
+    'concurrent joinList calls for the same link do not duplicate',
+    () async {
+      final dht = FakeDht();
+      final alice = make(dht);
+      final bob = make(dht);
+      await alice.load();
+      await bob.load();
+      final link = await alice.shareList(await alice.createList('trip'));
+
+      final results = await Future.wait([
+        bob.joinList(link, warm: false),
+        bob.joinList(link, warm: false),
+      ]);
+      expect(bob.lists.length, 1);
+      expect(identical(results[0], results[1]), isTrue);
+    },
+  );
+
+  test(
+    'offline edits do not advance republishedAt before reaching the dht',
+    () async {
+      final dht = FakeDht();
+      final net = FakeListNetwork(dht);
+      final repo = ListRepository(store: FakeListStore(), network: net);
+      await repo.load();
+      final list = await repo.createList('groceries');
+      await repo.shareList(list);
+      list.republishedAt = 0;
+
+      net.setReady(false);
+      final open = repo.open(list);
+      await open.open();
+      await settle();
+      await open.addItem('offline item');
+      await settle();
+      open.dispose();
+
+      expect(
+        list.republishedAt,
+        0,
+        reason: 'an edit that never wrote to the dht must not reset keepalive',
+      );
+    },
+  );
 }

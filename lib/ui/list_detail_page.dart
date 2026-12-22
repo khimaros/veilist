@@ -72,15 +72,16 @@ class _ListDetailPageState extends State<ListDetailPage>
   }
 
   void _onRepositoryChanged() {
-    if (widget.local.published == _wasPublished) return;
-    _wasPublished = widget.local.published;
-    final previous = _open;
-    _open = widget.repository.open(widget.local);
-    previous
-      ..removeListener(_markSeen)
-      ..dispose();
-    _open.addListener(_markSeen);
-    _open.open();
+    if (widget.local.published != _wasPublished) {
+      _wasPublished = widget.local.published;
+      final previous = _open;
+      _open = widget.repository.open(widget.local);
+      previous
+        ..removeListener(_markSeen)
+        ..dispose();
+      _open.addListener(_markSeen);
+      _open.open();
+    }
     if (mounted) setState(() {});
   }
 
@@ -159,6 +160,11 @@ class _ListDetailPageState extends State<ListDetailPage>
                         height: 20,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
+                    : widget.local.isShared
+                    ? Badge.count(
+                        count: widget.local.participantCount,
+                        child: const Icon(Icons.group),
+                      )
                     : const Icon(Icons.share),
                 onPressed: _publishing ? null : _share,
               ),
@@ -232,19 +238,23 @@ class _ListDetailPageState extends State<ListDetailPage>
     // drag the handle to reorder; the tile itself stays free for tap-to-edit
     // and swipe-to-delete. reordering is off while completed items are hidden,
     // so the visible indices always match the full list.
-    return ReorderableListView.builder(
-      scrollController: _scroll,
-      buildDefaultDragHandles: false,
-      itemCount: visible.length,
-      onReorderItem: open.reorder,
-      itemBuilder: (context, i) => _ItemTile(
-        key: ValueKey(visible[i].id),
-        index: i,
-        item: visible[i],
-        open: open,
-        canReorder: !_hideCompleted,
-        onEdit: () => _editItem(open, visible[i]),
-        onPickState: () => _pickState(open, visible[i]),
+    return RefreshIndicator(
+      onRefresh: () => open.refresh(verifyHeld: true),
+      child: ReorderableListView.builder(
+        scrollController: _scroll,
+        physics: const AlwaysScrollableScrollPhysics(),
+        buildDefaultDragHandles: false,
+        itemCount: visible.length,
+        onReorderItem: open.reorder,
+        itemBuilder: (context, i) => _ItemTile(
+          key: ValueKey(visible[i].id),
+          index: i,
+          item: visible[i],
+          open: open,
+          canReorder: !_hideCompleted,
+          onEdit: () => _editItem(open, visible[i]),
+          onPickState: () => _pickState(open, visible[i]),
+        ),
       ),
     );
   }
@@ -563,9 +573,14 @@ class _SyncChip extends StatelessWidget {
     return IconButton(
       tooltip: 'changes are $label',
       icon: Icon(icon, color: color),
-      onPressed: () => ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(detail))),
+      onPressed: () {
+        if (open.local.published) {
+          unawaited(open.refresh(verifyHeld: true).catchError((Object _) {}));
+        }
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(detail)));
+      },
     );
   }
 }

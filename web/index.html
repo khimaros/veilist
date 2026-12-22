@@ -86,6 +86,9 @@
     the blob under web/wasm/ is produced by `make wasm` (scripts/build_wasm.sh).
   -->
   <script type="module">
+    // capture the launch url before flutter's router initializes and rewrites
+    // or strips the `#/l/...` fragment (which broke link opens on iOS safari).
+    window.__veilistLaunchUrl = window.location.href;
     {{flutter_js}}
     {{flutter_build_config}}
 

@@ -20,22 +20,27 @@ class LinkHandler {
   final ListRepository repository;
   final GlobalKey<NavigatorState> navigatorKey;
   final _appLinks = AppLinks();
+  final Set<String> _openingKeys = {};
 
   /// the share link the app was launched with, if any, without opening it. read
   /// once at boot so the ui can show a loading screen for a launch link instead
   /// of flashing the listing while the node starts and the join runs. on web the
-  /// launch url is the page fragment (Uri.base); on native it comes from
-  /// app_links.
+  /// launch url is captured in index.html before flutter's router can rewrite
+  /// the fragment; on native it comes from app_links.
   Future<ShareLink?> initialLink() async {
-    final uri = kIsWeb ? Uri.base : await _appLinks.getInitialLink();
+    final uri = kIsWeb ? initialWebUrl() : await _appLinks.getInitialLink();
     return uri == null ? null : ShareLink.tryParse(uri);
   }
 
-  /// subscribe to links delivered while the app runs: a veilist:// intent, and -
-  /// on web - a link pasted into the already-open tab (a hash change neither
-  /// flutter nor app_links surfaces).
+  /// subscribe to links delivered while the app runs: a veilist:// intent on
+  /// native, and - on web - hash/history changes in the browser tab. web skips
+  /// app_links.uriLinkStream because app_links_web immediately replays the
+  /// initial launch url on listen, which would open the launch link twice.
   void listen() {
-    if (kIsWeb) hashChanges().listen(_tryOpen);
+    if (kIsWeb) {
+      hashChanges().listen(_tryOpen);
+      return;
+    }
     _appLinks.uriLinkStream.listen(_tryOpen);
   }
 
@@ -44,23 +49,28 @@ class LinkHandler {
   /// the listing underneath - so it uses a zero-duration transition; live links
   /// animate in over whatever is already on screen.
   Future<void> open(ShareLink link, {bool animate = true}) async {
-    final local = await repository.joinList(link, warm: false);
-    final nav = navigatorKey.currentState;
-    if (nav == null) return;
-    final page = ListDetailPage(repository: repository, local: local);
-    // not awaited: push completes only when the route is popped, and the boot
-    // path drops the loading screen as soon as the page is on screen.
-    unawaited(
-      nav.push(
-        animate
-            ? MaterialPageRoute<void>(builder: (_) => page)
-            : PageRouteBuilder<void>(
-                transitionDuration: Duration.zero,
-                reverseTransitionDuration: Duration.zero,
-                pageBuilder: (_, _, _) => page,
-              ),
-      ),
-    );
+    if (!_openingKeys.add(link.recordKey)) return;
+    try {
+      final local = await repository.joinList(link, warm: false);
+      final nav = navigatorKey.currentState;
+      if (nav == null) return;
+      final page = ListDetailPage(repository: repository, local: local);
+      // not awaited: push completes only when the route is popped, and the boot
+      // path drops the loading screen as soon as the page is on screen.
+      unawaited(
+        nav.push(
+          animate
+              ? MaterialPageRoute<void>(builder: (_) => page)
+              : PageRouteBuilder<void>(
+                  transitionDuration: Duration.zero,
+                  reverseTransitionDuration: Duration.zero,
+                  pageBuilder: (_, _, _) => page,
+                ),
+        ),
+      );
+    } finally {
+      _openingKeys.remove(link.recordKey);
+    }
   }
 
   Future<void> _tryOpen(Uri uri) async {

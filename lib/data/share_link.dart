@@ -66,7 +66,8 @@ class ShareLink {
     );
   }
 
-  /// parse either form. returns null if [uri] is not a well-formed list link.
+  /// parse app, web-fragment, or relative `/l/...` route forms. returns null
+  /// if [uri] is not a well-formed list link.
   static ShareLink? tryParse(Uri uri) {
     if (uri.scheme == kAppScheme) {
       // app form: the marker is the host, the key is the path.
@@ -78,22 +79,39 @@ class ShareLink {
       if (uri.fragment.isEmpty) return null;
       final inner = Uri.tryParse(uri.fragment);
       if (inner == null) return null;
-      final segs = inner.pathSegments.where((s) => s.isNotEmpty).toList();
-      if (segs.length < 2 || segs.first != kLinkSegment) return null;
-      return _build(segs.last, inner.queryParameters);
+      return _parseRoute(inner);
+    }
+    if (uri.scheme.isEmpty) {
+      // relative route delivered by flutter's didPushRouteInformation on web.
+      return _parseRoute(uri);
     }
     return null;
   }
 
+  static ShareLink? _parseRoute(Uri inner) {
+    final segs = inner.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segs.length < 2 || segs.first != kLinkSegment) return null;
+    return _build(segs.last, inner.queryParameters);
+  }
+
+  // messaging apps on iOS can double-encode `%3A` as `%253A` inside fragments.
+  static String _decodeOnceIfEncoded(String value) {
+    if (!value.contains('%')) return value;
+    try {
+      return Uri.decodeComponent(value);
+    } catch (_) {
+      return value;
+    }
+  }
+
   static ShareLink? _build(String recordKey, Map<String, String> q) {
-    final writer = q[_qWriter];
+    final rk = _decodeOnceIfEncoded(recordKey);
+    final rawWriter = q[_qWriter];
+    final writer = rawWriter == null ? null : _decodeOnceIfEncoded(rawWriter);
     final member = int.tryParse(q[_qMember] ?? '');
-    if (recordKey.isEmpty ||
-        writer == null ||
-        writer.isEmpty ||
-        member == null) {
+    if (rk.isEmpty || writer == null || writer.isEmpty || member == null) {
       return null;
     }
-    return ShareLink(recordKey: recordKey, writer: writer, memberIndex: member);
+    return ShareLink(recordKey: rk, writer: writer, memberIndex: member);
   }
 }

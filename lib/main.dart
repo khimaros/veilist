@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'data/list_network.dart';
 import 'data/list_repository.dart';
 import 'data/list_store.dart';
+import 'data/share_link.dart';
 import 'e2e/test_hook.dart';
 import 'ui/brand_theme.dart';
 import 'ui/link_handler.dart';
@@ -70,6 +71,21 @@ class _VeilistAppState extends State<VeilistApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  // handle browser fragment navigation (e.g. pasting a share link into an
+  // already-open safari tab) without letting Navigator crash on an unknown
+  // `/l/...` named route.
+  @override
+  Future<bool> didPushRouteInformation(
+    RouteInformation routeInformation,
+  ) async {
+    final link = ShareLink.tryParse(routeInformation.uri);
+    if (link != null) {
+      unawaited(_linkHandler.open(link));
+      return true;
+    }
+    return false;
   }
 
   // keep every list synced only while the app is foregrounded; release the
@@ -151,7 +167,18 @@ class _VeilistAppState extends State<VeilistApp> with WidgetsBindingObserver {
             accent: darkAccent,
             brightness: Brightness.dark,
           ),
-          home: ListingPage(repository: widget.repository),
+          // on web, opening `/#/l/...` gives flutter a non-root initialRoute.
+          // generate the root listing directly so Navigator never rejects
+          // `/l/...` with a null onUnknownRoute crash; LinkHandler pushes the
+          // shared list right after boot.
+          onGenerateInitialRoutes: (_) => [
+            MaterialPageRoute<void>(
+              builder: (_) => ListingPage(repository: widget.repository),
+            ),
+          ],
+          onUnknownRoute: (_) => MaterialPageRoute<void>(
+            builder: (_) => ListingPage(repository: widget.repository),
+          ),
           // a launch link is opened behind this cover, then it is removed to
           // reveal the list - so the listing never flashes in between.
           builder: (context, child) => Stack(

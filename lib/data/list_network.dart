@@ -15,6 +15,17 @@ import '../veilid/veilid_service.dart';
 /// a live change to one member's doc, delivered from a watch.
 typedef DocChange = ({String recordKey, int memberIndex, String json});
 
+/// a direct peer-to-peer message delivered over a veilid private route.
+/// [docJson] carries a live crdt doc push; [routeBlob] lets the receiver reply
+/// without a dht lookup; [digest] lets a hello message trigger a delta push.
+typedef PeerMessage = ({
+  String recordKey,
+  int memberIndex,
+  String? docJson,
+  String? routeBlob,
+  String? digest,
+});
+
 /// the result of creating a record: its key and the full member keypair pool
 /// (the creator keeps every slot's keypair to hand out on sharing).
 typedef CreatedRecord = ({String recordKey, List<String> pool});
@@ -39,6 +50,13 @@ typedef ReadProgressCallback = void Function(ReadProgress progress);
 /// retries for an online openDHTRecord that transiently returns TryAgain.
 const int _kOpenReadyRetries = 2;
 const Duration _kOpenRetryDelay = Duration(milliseconds: 500);
+
+/// peer route blobs published to odd subkeys older than this are treated as
+/// stale and ignored without wasting an appMessage into a dead route.
+const Duration _kPeerRouteTtl = Duration(minutes: 15);
+
+/// wire version for direct p2p PeerMessage envelopes.
+const int _kPeerProtoVersion = 1;
 
 /// only the even member data subkeys carry docs (see dht_layout.dart); skipping
 /// the reserved odd subkeys halves the subkeys an inspect must gather consensus
@@ -94,6 +112,24 @@ abstract class ListNetwork {
   /// changes from all open records; consumers filter by record key.
   Stream<DocChange> get changes;
 
+  /// direct peer-to-peer messages received on this node's shared private route.
+  Stream<PeerMessage> get peerMessages;
+
+  /// allocate/reuse this node's single shared private route and publish it to
+  /// [memberIndex]'s reserved route subkey if changed. returns the base64url
+  /// route blob, or null if offline/unavailable.
+  Future<String?> announceRoute(String recordKey, int memberIndex);
+
+  /// read fresh peer route blobs for [memberIndices] from their route subkeys.
+  Future<Map<int, String>> readPeerRoutes(
+    String recordKey,
+    Iterable<int> memberIndices,
+  );
+
+  /// send [message] directly to a peer's [routeBlob]. returns false (and
+  /// releases the cached remote route) if the route is dead or unreachable.
+  Future<bool> sendPeerMessage(String routeBlob, PeerMessage message);
+
   /// true if this record has local writes not yet flushed to the network.
   Future<bool> hasPendingWrites(String recordKey);
 
@@ -107,10 +143,29 @@ class VeilidListNetwork implements ListNetwork {
   VeilidListNetwork(
     this._service, {
     VeilidRoutingContext Function()? routingContext,
-  }) : _routingContext = routingContext;
+    Future<RouteBlob> Function()? newPrivateRoute,
+    Future<RouteId> Function(Uint8List blob)? importRemotePrivateRoute,
+    Future<void> Function(RouteId id)? releasePrivateRoute,
+    Stream<VeilidAppMessage>? appMessages,
+    Stream<VeilidUpdateRouteChange>? routeChanges,
+  }) : _routingContext = routingContext,
+       _newPrivateRoute = newPrivateRoute,
+       _importRemotePrivateRoute = importRemotePrivateRoute,
+       _releasePrivateRoute = releasePrivateRoute,
+       _appMessagesOverride = appMessages,
+       _routeChangesOverride = routeChanges {
+    _routeChangeSub = (_routeChangesOverride ?? _service.routeChanges).listen(
+      _onRouteChange,
+    );
+  }
 
   final VeilidService _service;
   final VeilidRoutingContext Function()? _routingContext;
+  final Future<RouteBlob> Function()? _newPrivateRoute;
+  final Future<RouteId> Function(Uint8List blob)? _importRemotePrivateRoute;
+  final Future<void> Function(RouteId id)? _releasePrivateRoute;
+  final Stream<VeilidAppMessage>? _appMessagesOverride;
+  final Stream<VeilidUpdateRouteChange>? _routeChangesOverride;
 
   // veilid keys opened_records by record key with no refcount: a second
   // openDHTRecord overwrites the entry, and a single closeDHTRecord removes it
@@ -119,7 +174,19 @@ class VeilidListNetwork implements ListNetwork {
   // other's watch. the underlying record opens once and closes on the last ref.
   final Map<String, int> _openRefs = {};
   final Map<String, int> _memberCounts = {};
+  final Map<String, Future<int>> _inFlightOpens = {};
   final Map<String, _InFlightRead> _inFlightReads = {};
+
+  // single shared local private route for all open lists (good neighbor: at
+  // most one route allocated per node, released when no records remain open).
+  RouteBlob? _localRoute;
+  String? _localRouteBlob;
+  Future<String?>? _allocatingRoute;
+  // "$recordKey/$memberIndex" -> routeBlob already published to that subkey.
+  final Map<String, String> _publishedRoutes = {};
+  // remote base64url routeBlob -> imported RouteId.
+  final Map<String, RouteId> _remoteRoutes = {};
+  StreamSubscription<VeilidUpdateRouteChange>? _routeChangeSub;
 
   VeilidRoutingContext get _rc =>
       _routingContext != null ? _routingContext() : _service.routingContext;
@@ -161,24 +228,41 @@ class VeilidListNetwork implements ListNetwork {
 
   @override
   Future<int> openRecord(String recordKey, {required String writer}) async {
-    final refs = _openRefs[recordKey] ?? 0;
-    if (refs == 0) {
-      final key = RecordKey.fromString(recordKey);
-      final kp = KeyPair.fromString(writer);
-      // opening a record this node has never seen requires a network inspect,
-      // which returns TryAgain until the record is reachable. a fresh joiner
-      // hits this every time, so retry rather than give up (which would leave
-      // us with zero members and read nothing).
-      final desc = await _openWithRetry(key, kp);
-      // watch only the even member data subkeys we actually write to.
-      await _rc.watchDHTValues(key, subkeys: _kMemberDataSubkeys);
-      final schema = desc.schema;
-      final count = schema is DHTSchemaSMPL ? schema.members.length : 0;
-      debugPrint('VEILIST_OPEN members=$count schema=${schema.runtimeType}');
-      _memberCounts[recordKey] = count;
+    if ((_openRefs[recordKey] ?? 0) > 0) {
+      _openRefs[recordKey] = _openRefs[recordKey]! + 1;
+      return _memberCounts[recordKey] ?? 0;
     }
-    _openRefs[recordKey] = refs + 1;
-    return _memberCounts[recordKey] ?? 0;
+    var pending = _inFlightOpens[recordKey];
+    if (pending == null) {
+      pending = _openOnce(recordKey, writer);
+      _inFlightOpens[recordKey] = pending;
+    }
+    try {
+      final count = await pending;
+      _openRefs[recordKey] = (_openRefs[recordKey] ?? 0) + 1;
+      return count;
+    } finally {
+      if (identical(_inFlightOpens[recordKey], pending)) {
+        _inFlightOpens.remove(recordKey);
+      }
+    }
+  }
+
+  Future<int> _openOnce(String recordKey, String writer) async {
+    final key = RecordKey.fromString(recordKey);
+    final kp = KeyPair.fromString(writer);
+    // opening a record this node has never seen requires a network inspect,
+    // which returns TryAgain until the record is reachable. a fresh joiner
+    // hits this every time, so retry rather than give up (which would leave
+    // us with zero members and read nothing).
+    final desc = await _openWithRetry(key, kp);
+    // watch only the even member data subkeys we actually write to.
+    await _rc.watchDHTValues(key, subkeys: _kMemberDataSubkeys);
+    final schema = desc.schema;
+    final count = schema is DHTSchemaSMPL ? schema.members.length : 0;
+    debugPrint('VEILIST_OPEN members=$count schema=${schema.runtimeType}');
+    _memberCounts[recordKey] = count;
+    return count;
   }
 
   Future<DHTRecordDescriptor> _openWithRetry(RecordKey key, KeyPair kp) async {
@@ -420,16 +504,17 @@ class VeilidListNetwork implements ListNetwork {
   ) async {
     final key = RecordKey.fromString(recordKey);
     final watch = Stopwatch()..start();
+    final bytes = Uint8List.fromList(utf8.encode(json));
     final conflict = await _rc.setDHTValue(
       key,
       memberDataSubkey(memberIndex),
-      Uint8List.fromList(utf8.encode(json)),
+      bytes,
     );
     final conflictJson = conflict == null ? null : utf8.decode(conflict.data);
     final diverged = conflictJson != null && conflictJson != json;
     debugPrint(
       'VEILIST_WRITE ${_short(recordKey)} member=$memberIndex '
-      'conflict=$diverged ms=${watch.elapsedMilliseconds}',
+      'bytes=${bytes.length} conflict=$diverged ms=${watch.elapsedMilliseconds}',
     );
     return diverged ? conflictJson : null;
   }
@@ -437,6 +522,194 @@ class VeilidListNetwork implements ListNetwork {
   @override
   Stream<DocChange> get changes =>
       _service.valueChanges.asyncExpand(_toChanges);
+
+  @override
+  Stream<PeerMessage> get peerMessages =>
+      (_appMessagesOverride ?? _service.appMessages).asyncExpand(
+        _toPeerMessage,
+      );
+
+  Stream<PeerMessage> _toPeerMessage(VeilidAppMessage msg) async* {
+    try {
+      final decoded = jsonDecode(utf8.decode(msg.message));
+      if (decoded is! Map<String, dynamic>) return;
+      if (decoded['v'] != _kPeerProtoVersion) return;
+      final rk = decoded['k'];
+      final m = decoded['m'];
+      if (rk is! String || m is! int) return;
+      final d = decoded['d'];
+      final r = decoded['r'];
+      final h = decoded['h'];
+      yield (
+        recordKey: rk,
+        memberIndex: m,
+        docJson: d is String ? d : null,
+        routeBlob: r is String ? r : null,
+        digest: h is String ? h : null,
+      );
+    } catch (_) {
+      // ignore malformed or foreign app messages.
+    }
+  }
+
+  Future<String?> _ensureLocalRoute() async {
+    if (_localRouteBlob != null) return _localRouteBlob;
+    final inflight = _allocatingRoute;
+    if (inflight != null) return inflight;
+    final future = () async {
+      try {
+        final alloc = _newPrivateRoute ?? Veilid.instance.newPrivateRoute;
+        final rb = await alloc();
+        _localRoute = rb;
+        _localRouteBlob = base64UrlEncode(rb.blob);
+        return _localRouteBlob;
+      } catch (e) {
+        debugPrint('VEILIST_ROUTE_ALLOC_FAIL $e');
+        return null;
+      }
+    }();
+    _allocatingRoute = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_allocatingRoute, future)) _allocatingRoute = null;
+    }
+  }
+
+  @override
+  Future<String?> announceRoute(String recordKey, int memberIndex) async {
+    final blob = await _ensureLocalRoute();
+    if (blob == null) return null;
+    final slotKey = '$recordKey/$memberIndex';
+    if (_publishedRoutes[slotKey] == blob) return blob;
+    try {
+      final payload = jsonEncode({
+        'r': blob,
+        't': DateTime.now().microsecondsSinceEpoch,
+      });
+      await _rc.setDHTValue(
+        RecordKey.fromString(recordKey),
+        memberRouteSubkey(memberIndex),
+        Uint8List.fromList(utf8.encode(payload)),
+      );
+      _publishedRoutes[slotKey] = blob;
+    } catch (e) {
+      debugPrint('VEILIST_ROUTE_PUBLISH_FAIL ${_short(recordKey)}: $e');
+    }
+    return blob;
+  }
+
+  @override
+  Future<Map<int, String>> readPeerRoutes(
+    String recordKey,
+    Iterable<int> memberIndices,
+  ) async {
+    final slots = memberIndices.toSet().toList();
+    if (slots.isEmpty) return const {};
+    final key = RecordKey.fromString(recordKey);
+    final cutoff =
+        DateTime.now().microsecondsSinceEpoch - _kPeerRouteTtl.inMicroseconds;
+    final results = await Future.wait(
+      slots.map((i) async {
+        try {
+          final v = await _rc.getDHTValue(
+            key,
+            memberRouteSubkey(i),
+            forceRefresh: true,
+          );
+          if (v == null) return null;
+          final j = jsonDecode(utf8.decode(v.data));
+          if (j is! Map<String, dynamic>) return null;
+          final blob = j['r'];
+          final ts = j['t'];
+          if (blob is! String || ts is! int || ts < cutoff) return null;
+          return MapEntry(i, blob);
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+    return {
+      for (final e in results)
+        if (e != null) e.key: e.value,
+    };
+  }
+
+  @override
+  Future<bool> sendPeerMessage(String routeBlob, PeerMessage message) async {
+    RouteId? routeId = _remoteRoutes[routeBlob];
+    if (routeId == null) {
+      try {
+        final raw = base64Url.decode(base64Url.normalize(routeBlob));
+        final imp =
+            _importRemotePrivateRoute ??
+            Veilid.instance.importRemotePrivateRoute;
+        routeId = await imp(raw);
+        _remoteRoutes[routeBlob] = routeId;
+      } catch (_) {
+        return false;
+      }
+    }
+    final payload = jsonEncode({
+      'v': _kPeerProtoVersion,
+      'k': message.recordKey,
+      'm': message.memberIndex,
+      if (message.docJson != null) 'd': message.docJson,
+      if (message.routeBlob != null) 'r': message.routeBlob,
+      if (message.digest != null) 'h': message.digest,
+    });
+    final bytes = Uint8List.fromList(utf8.encode(payload));
+    if (bytes.length > kMaxSubkeyBytes) return false;
+    try {
+      await _rc.appMessage(TargetRouteId(routeId: routeId), bytes);
+      return true;
+    } catch (_) {
+      _remoteRoutes.remove(routeBlob);
+      await _releaseRoute(routeId);
+      return false;
+    }
+  }
+
+  void _onRouteChange(VeilidUpdateRouteChange u) {
+    final local = _localRoute;
+    if (local != null && u.deadRoutes.contains(local.routeId.toString())) {
+      _localRoute = null;
+      _localRouteBlob = null;
+      _publishedRoutes.clear();
+    }
+    if (u.deadRemoteRoutes.isNotEmpty) {
+      final dead = u.deadRemoteRoutes.toSet();
+      final staleKeys = <String>[];
+      _remoteRoutes.forEach((blob, id) {
+        if (dead.contains(id.toString())) staleKeys.add(blob);
+      });
+      for (final k in staleKeys) {
+        _remoteRoutes.remove(k);
+      }
+    }
+  }
+
+  Future<void> _releaseRoute(RouteId id) async {
+    try {
+      final rel = _releasePrivateRoute ?? Veilid.instance.releasePrivateRoute;
+      await rel(id);
+    } catch (_) {
+      // best-effort cleanup.
+    }
+  }
+
+  Future<void> _releaseAllRoutes() async {
+    final local = _localRoute;
+    _localRoute = null;
+    _localRouteBlob = null;
+    _publishedRoutes.clear();
+    if (local != null) await _releaseRoute(local.routeId);
+    final remotes = _remoteRoutes.values.toList();
+    _remoteRoutes.clear();
+    for (final id in remotes) {
+      await _releaseRoute(id);
+    }
+  }
 
   // map a watch update to per-member doc changes. veilid includes the changed
   // value inline only for a single-subkey change; when it coalesces several
@@ -523,7 +796,9 @@ class VeilidListNetwork implements ListNetwork {
     }
     _openRefs.remove(recordKey);
     _memberCounts.remove(recordKey);
+    _publishedRoutes.removeWhere((k, _) => k.startsWith('$recordKey/'));
     await _rc.closeDHTRecord(RecordKey.fromString(recordKey));
+    if (_openRefs.isEmpty) await _releaseAllRoutes();
   }
 
   @override
@@ -531,8 +806,15 @@ class VeilidListNetwork implements ListNetwork {
     final key = RecordKey.fromString(recordKey);
     _openRefs.remove(recordKey);
     _memberCounts.remove(recordKey);
+    _publishedRoutes.removeWhere((k, _) => k.startsWith('$recordKey/'));
     await _rc.closeDHTRecord(key);
     await _rc.deleteDHTRecord(key);
+    if (_openRefs.isEmpty) await _releaseAllRoutes();
+  }
+
+  void dispose() {
+    _routeChangeSub?.cancel();
+    _routeChangeSub = null;
   }
 }
 

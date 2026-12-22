@@ -42,6 +42,10 @@ const int kForegroundSyncConcurrencyWeb = 2;
 /// else would bring it back before the next reconnect.
 const Duration kRosterRetryInterval = Duration(seconds: 30);
 
+/// debounce window for dht writes on published veilid lists so rapid taps
+/// coalesce into one dht fanout while p2p peer messages still send immediately.
+const Duration kDhtWriteDebounce = Duration(milliseconds: 600);
+
 class ListRepository extends ChangeNotifier {
   ListRepository({required ListStore store, required ListNetwork network})
     : _store = store,
@@ -170,6 +174,11 @@ class ListRepository extends ChangeNotifier {
       title: '',
       addedAt: _nowMicros(),
     );
+    // register synchronously before any await so concurrent joins for the same
+    // link (e.g. browser hashchange + route notification) never duplicate.
+    _lists.add(local);
+    _sort();
+    notifyListeners();
     if (warm && _network.isReady) {
       var opened = false;
       try {
@@ -183,6 +192,9 @@ class ListRepository extends ChangeNotifier {
         // title, which the open list refreshes anyway.
         final folded = foldDocs(read.docs.values.map(_decodeDoc));
         local.title = folded.title;
+        if (read.docs.length > local.knownMembers) {
+          local.knownMembers = read.docs.length;
+        }
         // joining is a deliberate act and the joiner opens the list next, so
         // what came back with the invitation does not count as an unseen change.
         local.seenDigest = local.contentDigest = foldDigest(folded.items);
@@ -202,8 +214,6 @@ class ListRepository extends ChangeNotifier {
     }
 
     await _store.save(local);
-    _lists.add(local);
-    _sort();
     notifyListeners();
     // defer one microtask so a caller opening the joined list right away claims
     // _openCounts first and avoids launching a second forced read beside
@@ -223,6 +233,7 @@ class ListRepository extends ChangeNotifier {
       if (slot != null) {
         list.assignedSlots.add(slot);
         await _store.save(list);
+        notifyListeners();
         return ShareLink(
           recordKey: list.recordKey,
           writer: list.memberPool[slot],
@@ -260,8 +271,13 @@ class ListRepository extends ChangeNotifier {
       network: _networkFor(list),
       onTitleChanged: (t) => _updateCachedTitle(list, t),
       onDocChanged: (json) => _saveDoc(list, json),
+      onPublished: () => _notePublished(list),
       onContentRead: (d) => _noteContent(list, d),
+      onMembersSeen: (n) => _noteMembers(list, n),
       onClosed: () => _release(key),
+      writeDebounce: list.published && _network is VeilidListNetwork
+          ? kDhtWriteDebounce
+          : Duration.zero,
     );
   }
 
@@ -292,11 +308,15 @@ class ListRepository extends ChangeNotifier {
   }
 
   // keep this device's own doc on-device, alongside the dht record rather than
-  // only inside it, and note that the record was just written to.
+  // only inside it. republishedAt is updated separately in _notePublished once
+  // a write actually reaches the dht.
   void _saveDoc(LocalList list, String json) {
-    list
-      ..localDoc = json
-      ..republishedAt = _nowMicros();
+    list.localDoc = json;
+    unawaited(_store.save(list));
+  }
+
+  void _notePublished(LocalList list) {
+    list.republishedAt = _nowMicros();
     unawaited(_store.save(list));
   }
 
@@ -333,6 +353,13 @@ class ListRepository extends ChangeNotifier {
   void _noteContent(LocalList list, String digest) {
     if (list.contentDigest == digest) return;
     list.contentDigest = digest;
+    _store.save(list);
+    notifyListeners();
+  }
+
+  void _noteMembers(LocalList list, int count) {
+    if (count <= list.knownMembers) return;
+    list.knownMembers = count;
     _store.save(list);
     notifyListeners();
   }
@@ -494,6 +521,7 @@ class ListRepository extends ChangeNotifier {
       );
       final folded = foldDocs(read.docs.values.map(_decodeDoc));
       _updateCachedTitle(list, folded.title);
+      _noteMembers(list, read.docs.length);
       // only a whole read describes the list. a partial or empty one folds to
       // less than is there, and noting that as the content would mark the list
       // changed on the strength of a read that reached nothing (see R16).
@@ -523,10 +551,28 @@ class ListRepository extends ChangeNotifier {
       await _store.save(list);
     }
     final now = _nowMicros();
+    var compacted = false;
+    if (read.complete && read.docs.isNotEmpty) {
+      final allDocs = {
+        for (final e in read.docs.entries) e.key: _decodeDoc(e.value),
+        list.memberIndex: localDoc,
+      };
+      final res = localDoc.compact(
+        allDocs: allDocs,
+        selfMember: list.memberIndex,
+        nowMicros: now,
+      );
+      if (res.changed) {
+        localDoc = res.doc;
+        compacted = true;
+        list.localDoc = jsonEncode(localDoc.toJson());
+        await _store.save(list);
+      }
+    }
     final stale = now - list.republishedAt >= kRepublishInterval.inMicroseconds;
     final ahead =
         read.complete && read.docs.isNotEmpty && localDoc.hasNewerThan(netDoc);
-    if (!stale && !ahead) return;
+    if (!stale && !ahead && !compacted) return;
     var payload = jsonEncode(localDoc.toJson());
     final conflict = await _network.writeDoc(
       list.recordKey,

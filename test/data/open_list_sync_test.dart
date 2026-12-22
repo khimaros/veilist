@@ -259,6 +259,7 @@ class SlowReadNetwork extends FakeListNetwork {
   /// when set, every network read takes this long instead of waiting on [gate].
   final Duration? delay;
   final gate = Completer<void>();
+  Completer<void>? nextGate;
   int inFlight = 0;
   int maxInFlight = 0;
 
@@ -274,7 +275,8 @@ class SlowReadNetwork extends FakeListNetwork {
     inFlight++;
     if (inFlight > maxInFlight) maxInFlight = inFlight;
     try {
-      await (delay == null ? gate.future : Future<void>.delayed(delay!));
+      final activeGate = nextGate ?? gate;
+      await (delay == null ? activeGate.future : Future<void>.delayed(delay!));
       return await super.readDocs(
         recordKey,
         memberCount,
@@ -1401,6 +1403,510 @@ void main() {
     );
     open.dispose();
   });
+
+  test('syncStatus stays syncing while a write is in flight or failed', () {
+    // previously _updateSync only checked hasPendingWrites() and _liveSynced,
+    // so an in-flight setDHTValue or a write that threw an error flipped the
+    // chip right back to cloud_done ("synced") while the edit had not landed.
+    fakeAsync((async) {
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+      );
+      final net = _GatedWriteNetwork(dht);
+      final open = openAs(dht, rec, member: 0, net: net);
+      unawaited(open.open());
+      async.flushMicrotasks();
+      expect(open.syncStatus, SyncStatus.synced);
+
+      // hold the write in flight and let a tick run _updateSync().
+      net.gate = Completer<void>();
+      unawaited(open.addItem('in flight'));
+      async.elapse(const Duration(seconds: 4));
+      expect(
+        open.syncStatus,
+        SyncStatus.syncing,
+        reason: 'must not show synced while a write is still in flight',
+      );
+
+      // fail the write; status must stay syncing until a later write succeeds.
+      net.failNext = true;
+      net.gate!.complete();
+      net.gate = null;
+      async.flushMicrotasks();
+      async.elapse(const Duration(seconds: 4));
+      expect(
+        open.syncStatus,
+        SyncStatus.syncing,
+        reason: 'must not show synced after a write failed to reach the dht',
+      );
+
+      // next reconcile heals the missing write and only then flips to synced.
+      async.elapse(const Duration(seconds: 12));
+      expect(stored(dht, rec, 0), contains('in flight'));
+      expect(open.syncStatus, SyncStatus.synced);
+      open.dispose();
+    });
+  });
+
+  test('reconnecting stays syncing until the reconnect read finishes', () {
+    // after going offline and coming back, _liveSynced used to remain true from
+    // the previous session so the chip showed synced before pulling missed edits.
+    fakeAsync((async) {
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+      );
+      final net = SlowReadNetwork(dht);
+      final open = openAs(dht, rec, member: 1, net: net);
+      unawaited(open.open());
+      async.flushMicrotasks();
+      net.gate.complete();
+      async.flushMicrotasks();
+      expect(open.syncStatus, SyncStatus.synced);
+
+      // drop offline, then come back while the reconnect read is still out.
+      net.setReady(false);
+      async.flushMicrotasks();
+      expect(open.syncStatus, SyncStatus.offline);
+
+      final reconnectGate = Completer<void>();
+      net.nextGate = reconnectGate;
+      net.setReady(true);
+      async.elapse(const Duration(seconds: 4));
+      expect(
+        open.syncStatus,
+        SyncStatus.syncing,
+        reason: 'must not show synced before the reconnect read lands',
+      );
+
+      reconnectGate.complete();
+      async.flushMicrotasks();
+      expect(open.syncStatus, SyncStatus.synced);
+      open.dispose();
+    });
+  });
+
+  test('owner reconciles a newly written assigned slot missed by inspect', () {
+    // when an owner stays on ListDetailPage after sharing slot 1, veilid's
+    // patched inspect can still stop at 3 peers reporting slot 1 as NONE.
+    // OpenList must check assignedSlots directly during reconcile so the owner
+    // sees the peer's edit without backing out to the main screen.
+    fakeAsync((async) {
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+      );
+      final net = InspectBlindNetwork(dht, hidden: 1);
+      final open = OpenList(
+        local: LocalList(
+          recordKey: rec.recordKey,
+          isOwner: true,
+          writer: rec.pool[0],
+          memberIndex: 0,
+          title: 'groceries',
+          addedAt: 0,
+          assignedSlots: {0, 1},
+        ),
+        network: net,
+      );
+      unawaited(open.open());
+      async.flushMicrotasks();
+      expect(open.items.map((i) => i.text), ['milk']);
+
+      // peer writes to slot 1 with watch dropped; inspect still hides slot 1.
+      dht.dropNextChanges(1);
+      writeMember(
+        dht,
+        rec.recordKey,
+        1,
+        Contribution()..addItem('p', 'from bob', const LogicalTs(5, 1)),
+      );
+      async.elapse(const Duration(seconds: 15));
+      expect(
+        open.items.map((i) => i.text),
+        containsAll(['milk', 'from bob']),
+        reason: 'reconcile must check assignedSlots when inspect misses them',
+      );
+      open.dispose();
+    });
+  });
+
+  test(
+    'reorder touches only the moved item instead of rewriting all items',
+    () async {
+      // fractional integer ordering keeps peer docs small: moving one item
+      // should only assert an order for that item, not every untouched peer item.
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()
+          ..addItem('a', 'alpha', const LogicalTs(1000, 0))
+          ..addItem('b', 'beta', const LogicalTs(2000, 0))
+          ..addItem('c', 'gamma', const LogicalTs(3000, 0))
+          ..addItem('d', 'delta', const LogicalTs(4000, 0)),
+      );
+      final open = openAs(dht, rec, member: 1);
+      await open.open();
+      await settle();
+
+      // move 'd' between 'a' and 'b'.
+      await open.reorder(3, 1);
+      await settle();
+      expect(open.items.map((i) => i.text), [
+        'alpha',
+        'delta',
+        'beta',
+        'gamma',
+      ]);
+
+      final m1 = MemberDoc.fromJson(
+        jsonDecode(dht.readDocs(rec.recordKey)[1]!) as Map<String, dynamic>,
+      );
+      expect(m1.contribution.items.keys.toList(), [
+        'd',
+      ], reason: 'only the moved item should receive an order assertion');
+      open.dispose();
+    },
+  );
+
+  test(
+    'a bloated list over 32kb compacts deleted history to stay writable',
+    () async {
+      // veilid rejects subkey writes larger than 32768 bytes. a long-lived list
+      // with hundreds of deleted items must compact dead fields and old tombstones
+      // so new edits succeed instead of permanently bricking the list.
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      final now = DateTime.now().microsecondsSinceEpoch;
+      final oldTs = LogicalTs(now - const Duration(days: 14).inMicroseconds, 0);
+      final c = Contribution()
+        ..addItem('live', 'still here', LogicalTs(now, 0));
+      for (var i = 0; i < 200; i++) {
+        final id = '0-$i';
+        c
+          ..addItem(id, 'a long historical grocery item number $i', oldTs)
+          ..setState(id, ItemState.complete, oldTs)
+          ..removeItem(id, LogicalTs(oldTs.micros + 1, 0));
+      }
+      final bloatedJson = jsonEncode(MemberDoc(contribution: c).toJson());
+      expect(utf8.encode(bloatedJson).length, greaterThan(32768));
+
+      writeMember(
+        dht,
+        rec.recordKey,
+        1,
+        Contribution()..addItem('peer', 'from peer', LogicalTs(now, 1)),
+      );
+      final net = _SizeLimitedNetwork(dht, maxBytes: 32768);
+      final open = openAs(
+        dht,
+        rec,
+        member: 0,
+        owner: true,
+        net: net,
+        localDoc: bloatedJson,
+      );
+      await open.open();
+      await settle();
+      await settle();
+
+      await open.addItem('fresh item');
+      await settle();
+      await settle();
+
+      expect(net.rejectedForSize, 0);
+      expect(stored(dht, rec, 0), containsAll(['still here', 'fresh item']));
+      expect(
+        utf8.encode(dht.readDocs(rec.recordKey)[0]!).length,
+        lessThan(28672),
+      );
+      open.dispose();
+    },
+  );
+
+  test('idle background reconcile backs off to be a good network neighbor', () {
+    // an open list with no activity must back off its reconcile interval
+    // (12s -> 24s -> 48s -> 60s) rather than polling the dht every 12s forever.
+    fakeAsync((async) {
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+      );
+      final net = _CountingReadNetwork(dht);
+      final open = openAs(dht, rec, member: 1, net: net);
+      unawaited(open.open());
+      async.flushMicrotasks();
+      net.forcedReads = 0;
+
+      // over 2 minutes of idle time, 12s constant polling would do 10 reads;
+      // backed-off polling (12s, +24s=36s, +48s=84s) does at most 4 reads.
+      async.elapse(const Duration(seconds: 120));
+      expect(
+        net.forcedReads,
+        lessThanOrEqualTo(4),
+        reason: 'idle reconcile must back off instead of polling every 12s',
+      );
+      open.dispose();
+    });
+  });
+
+  test(
+    'online peers sync edits live over private routes without dht watches',
+    () async {
+      // drop all dht watch notifications: live edits must still land immediately
+      // via direct peer-to-peer messages over announced private routes.
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(
+        dht,
+        rec.recordKey,
+        0,
+        Contribution()..addItem('o', 'milk', const LogicalTs(1, 0)),
+      );
+      writeMember(
+        dht,
+        rec.recordKey,
+        1,
+        Contribution()..addItem('b', 'eggs', const LogicalTs(2, 1)),
+      );
+
+      final aliceNet = FakeListNetwork(dht);
+      final bobNet = FakeListNetwork(dht);
+      final alice = openAs(dht, rec, member: 0, owner: true, net: aliceNet);
+      final bob = openAs(dht, rec, member: 1, net: bobNet);
+      await alice.open();
+      await bob.open();
+      await settle();
+      await settle();
+
+      // kill dht watches completely; only direct p2p routes can deliver edits now.
+      dht.dropNextChanges(999);
+      await alice.addItem('via p2p from alice');
+      await settle();
+      expect(
+        bob.items.map((i) => i.text),
+        contains('via p2p from alice'),
+        reason: 'p2p route must deliver alice edit immediately without watch',
+      );
+
+      await bob.addItem('via p2p from bob');
+      await settle();
+      expect(
+        alice.items.map((i) => i.text),
+        contains('via p2p from bob'),
+        reason: 'p2p route must deliver bob edit back without dht watch',
+      );
+      alice.dispose();
+      bob.dispose();
+    },
+  );
+
+  test('rapid edits debounce into one dht write and flush on dispose', () {
+    // good-neighbor dht usage: multiple rapid taps coalesce into a single dht
+    // fanout after writeDebounce, while leaving the screen flushes at once.
+    fakeAsync((async) {
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      writeMember(dht, rec.recordKey, 0, Contribution());
+      final net = _CountingWriteNetwork(dht);
+      final open = OpenList(
+        local: LocalList(
+          recordKey: rec.recordKey,
+          isOwner: true,
+          writer: rec.pool[0],
+          memberIndex: 0,
+          title: '',
+          addedAt: 0,
+        ),
+        network: net,
+        writeDebounce: const Duration(milliseconds: 600),
+      );
+      unawaited(open.open());
+      async.flushMicrotasks();
+
+      unawaited(open.addItem('one'));
+      async.elapse(const Duration(milliseconds: 100));
+      unawaited(open.addItem('two'));
+      async.elapse(const Duration(milliseconds: 100));
+      unawaited(open.addItem('three'));
+      async.elapse(const Duration(milliseconds: 100));
+      expect(net.writes, 0, reason: 'debounce holds the dht fanout');
+
+      async.elapse(const Duration(milliseconds: 600));
+      expect(
+        net.writes,
+        1,
+        reason: 'three rapid edits coalesce into one write',
+      );
+      expect(stored(dht, rec, 0), containsAll(['one', 'two', 'three']));
+
+      // an edit made right before dispose must still flush before close.
+      unawaited(open.addItem('before leave'));
+      open.dispose();
+      async.flushMicrotasks();
+      expect(net.writes, 2);
+      expect(stored(dht, rec, 0), contains('before leave'));
+    });
+  });
+
+  test(
+    'opening an evicted old list auto-compacts and reseeds localDoc to the same record',
+    () async {
+      // if an old list aged out of the dht lru (network reports empty) while this
+      // device still holds localDoc (even if bloated >32kb), opening it compacts
+      // and reseeds the doc onto the same recordKey so existing share links keep
+      // working without creating a new list.
+      final dht = FakeDht();
+      final rec = dht.createRecord();
+      final now = DateTime.now().microsecondsSinceEpoch;
+      final oldTs = LogicalTs(now - const Duration(days: 14).inMicroseconds, 0);
+      final c = Contribution()
+        ..addItem('keep', 'still alive', LogicalTs(now, 0));
+      for (var i = 0; i < 200; i++) {
+        final id = '0-$i';
+        c
+          ..addItem(id, 'deleted item number $i with extra text', oldTs)
+          ..removeItem(id, LogicalTs(oldTs.micros + 1, 0));
+      }
+      final bloated = jsonEncode(MemberDoc(contribution: c).toJson());
+      expect(utf8.encode(bloated).length, greaterThan(32768));
+
+      final net = _EvictedOnceNetwork(dht, maxBytes: 32768);
+      final open = openAs(
+        dht,
+        rec,
+        member: 0,
+        owner: true,
+        net: net,
+        localDoc: bloated,
+      );
+      await open.open();
+      await settle();
+      await settle();
+
+      expect(net.rejectedForSize, 0);
+      expect(stored(dht, rec, 0), ['still alive']);
+      expect(
+        utf8.encode(dht.readDocs(rec.recordKey)[0]!).length,
+        lessThan(28672),
+      );
+      open.dispose();
+    },
+  );
+}
+
+// simulates a dht that evicted the record (returns empty until reseeded),
+// while enforcing veilid's 32kb per-subkey size limit.
+class _EvictedOnceNetwork extends _SizeLimitedNetwork {
+  _EvictedOnceNetwork(super.dht, {required super.maxBytes});
+
+  @override
+  Future<DocsRead> readDocs(
+    String recordKey,
+    int memberCount, {
+    bool forceRefresh = false,
+    bool verifyHeld = false,
+    ReadProgressCallback? onProgress,
+  }) async => (docs: dht.readDocs(recordKey), complete: true);
+}
+
+class _CountingWriteNetwork extends FakeListNetwork {
+  _CountingWriteNetwork(super.dht);
+
+  int writes = 0;
+
+  @override
+  Future<String?> writeDoc(String recordKey, int memberIndex, String json) {
+    writes++;
+    return super.writeDoc(recordKey, memberIndex, json);
+  }
+}
+
+// enforces veilid's 32kb per-subkey size limit on writes.
+class _SizeLimitedNetwork extends FakeListNetwork {
+  _SizeLimitedNetwork(super.dht, {required this.maxBytes});
+
+  final int maxBytes;
+  int rejectedForSize = 0;
+
+  @override
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
+    if (utf8.encode(json).length > maxBytes) {
+      rejectedForSize++;
+      throw StateError('subkey value exceeds $maxBytes bytes');
+    }
+    return super.writeDoc(recordKey, memberIndex, json);
+  }
+}
+
+class _CountingReadNetwork extends FakeListNetwork {
+  _CountingReadNetwork(super.dht);
+
+  int forcedReads = 0;
+
+  @override
+  Future<DocsRead> readDocs(
+    String recordKey,
+    int memberCount, {
+    bool forceRefresh = false,
+    bool verifyHeld = false,
+    ReadProgressCallback? onProgress,
+  }) {
+    if (forceRefresh) forcedReads++;
+    return super.readDocs(
+      recordKey,
+      memberCount,
+      forceRefresh: forceRefresh,
+      verifyHeld: verifyHeld,
+      onProgress: onProgress,
+    );
+  }
+}
+
+// holds writes behind [gate] and optionally throws on the next write.
+class _GatedWriteNetwork extends FakeListNetwork {
+  _GatedWriteNetwork(super.dht);
+
+  Completer<void>? gate;
+  bool failNext = false;
+
+  @override
+  Future<String?> writeDoc(
+    String recordKey,
+    int memberIndex,
+    String json,
+  ) async {
+    await gate?.future;
+    if (failNext) {
+      failNext = false;
+      throw StateError('TryAgain');
+    }
+    return super.writeDoc(recordKey, memberIndex, json);
+  }
 }
 
 // rejects the first write with [conflictDoc] (as veilid's setDHTValue does on

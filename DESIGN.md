@@ -49,9 +49,11 @@ M_i = DHTSchemaMember(mKey: memberPubKey_i, mCnt: kSubkeysPerMember)
 - the list **title** is a last-writer-wins field carried in each member's doc;
   the fold takes the greatest-ts title, so any member (not just the creator) can
   rename the list.
-- member i owns subkeys `[i*K, (i+1)*K)` where K = `kSubkeysPerMember`. this is
-  member i's **contribution map** (below). K > 1 leaves headroom to chunk a
-  large map across subkeys later; v1 uses the first subkey of the range.
+- member i owns subkeys `[i*K, (i+1)*K)` where K = `kSubkeysPerMember` (2).
+  even subkey `2*i` (`memberDataSubkey`) holds member i's **contribution map**
+  (below); odd subkey `2*i + 1` (`memberRouteSubkey`) holds member i's ephemeral
+  private route blob (`{"r": "<base64url>", "t": <micros>}`) for live p2p sync
+  while the list is open.
 
 sharing hands a distinct unused member keypair to each invitee, so every
 collaborator writes a different slot and is individually attributable and
@@ -64,8 +66,17 @@ never clobbers a concurrent text edit.
 
 a member's contribution map is `itemId -> { field -> {value, ts} }` for the
 fields `present` (bool), `text` (string), `state` (enum), `order` (int). this
-map is already compacted: it only ever holds each writer's latest assertion per
-field, so it stays O(items the member touched) and fits one subkey.
+map stays compact and safely under veilid's 32,768-byte per-subkey limit
+(`kMaxSubkeyBytes`):
+
+- `reorder()` picks a midpoint integer order between the moved item's new
+  neighbors (spacing ends by `kOrderStep = 1024`), updating only the 1 moved
+  item instead of all N items unless two adjacent orders have no integer gap.
+- `MemberDoc.compact` strips dead `text`/`state`/`order` fields from tombstoned
+  items immediately, drops orphan assertions and losing `present: true` entries
+  for dead items once a whole read is loaded, prunes tombstones older than
+  `kTombstoneRetention` (7 days) when no other member asserts `present: true`,
+  and enforces a `kTargetSubkeyBytes` (28 KB) safety budget oldest-first.
 
 `ts` is a **hybrid logical timestamp**: `(wallClockMicros, counter,
 memberIndex)`, compared lexicographically in that order. plain wall-clock
@@ -147,10 +158,14 @@ camera available" state, with pasting still open. serving over https (via
 veilid's WebTransport + WSS browser transports) unlocks camera scanning in the
 web fallback too.
 
-opening a launch link shows a loading screen rather than the listing: `main`
-resolves the link (`LinkHandler.initialLink`) before starting the node, covers
-the app with a spinner (`MaterialApp.builder`) while the node attaches and the
-join runs, then pushes the detail page with a zero-duration transition and drops
+opening a launch link shows a loading screen rather than the listing: on web,
+`web/index.html` captures `window.__veilistLaunchUrl` before flutter's router
+initializes, `MaterialApp` handles `onGenerateInitialRoutes` and
+`didPushRouteInformation` so `/l/...` routes never hit a null `onUnknownRoute`,
+and `main` resolves the link (`LinkHandler.initialLink`) before starting the
+node, covers the app with a spinner (`MaterialApp.builder`) while the node
+attaches and the join runs, then pushes the detail page with a zero-duration
+transition and drops the cover.
 the cover - so an incoming shared list goes loading -> list without the listing
 flashing behind it. a normal launch drops the cover as soon as boot finds no
 link and shows the listing immediately while the node connects (local-first).
@@ -377,6 +392,36 @@ automatically re-publishes when a whole read or shared-slot update shows local
 state is strictly ahead of the dht copy (healing lost writes, closes mid-write,
 offline edits reopened later, or evicted records). `ListRepository._syncOnce`
 performs the same merge and local-ahead self-heal during foreground sync.
+
+## hybrid p2p live sync and good-neighbor dht usage
+
+the dht is the durable async backing store (offline edits, cold open, R4
+attribution/revocation, R8 privacy), while live edits between online peers take
+a direct p2p fast path over veilid private routes:
+
+- **one shared private route per node**: `VeilidListNetwork` allocates at most
+  one local `PrivateRoute` for the whole app, publishes its blob to
+  `memberRouteSubkey(i)` only for open lists (and only when changed), listens to
+  `VeilidUpdateRouteChange` for dead routes, and releases all local and imported
+  remote routes when the last open record closes.
+- **direct `appMessage` push**: when `OpenList` discovers peers' non-expired
+  routes (within 15 minutes), it sends a lightweight hello carrying our route
+  blob and folded digest; if digests differ the peer replies with its doc. on
+  every local edit, `OpenList` broadcasts the compacted doc directly to active
+  peer routes immediately (evicting any dead route on the first failed send).
+- **debounced dht writes**: rapid taps on a published list are debounced
+  (`kDhtWriteDebounce = 600ms`) into a single 20-peer dht write while still
+  persisting locally and pushing via p2p immediately; `dispose()` flushes any
+  pending debounced write before closing the record.
+- **adaptive idle reconcile backoff**: background reconcile starts at 12s (4
+  ticks) and doubles up to 60s (`_kMaxReconcileTicks = 20`) when idle, resetting
+  to 12s on any local edit, remote update, peer message, reconnect, or manual
+  pull-to-refresh. empty `assignedSlots` are probed on the first reconcile or
+  after a new share rather than every idle tick.
+- **truthful sync status (R13)**: `OpenList._updateSync` stays `syncing` while
+  writes are debounced, in flight, pending confirmation, or unconfirmed after a
+  transient error, and resets `_liveSynced` across offline disconnects so
+  `cloud_done` only appears once a fresh whole read and all local writes land.
 
 ## staying in sync while open and in the roster
 

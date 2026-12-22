@@ -138,14 +138,18 @@ class _ListTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final subtitle = list.isOwner ? 'created by you' : 'shared with you';
+    final subtitle = !list.isShared
+        ? 'just you'
+        : list.isOwner
+        ? 'shared - ${list.participantCount} members'
+        : 'shared with you - ${list.participantCount} members';
     // changed since this device last had it on screen (R17). the listing shows
     // only a title, so without this a peer's edits are invisible until you open
     // the list and compare against memory.
     final updated = list.hasUpdates;
     return ListTile(
       leading: CircleAvatar(
-        child: Icon(list.isOwner ? Icons.edit_note : Icons.group),
+        child: Icon(list.isShared ? Icons.group : Icons.edit_note),
       ),
       title: Text(
         list.title.isEmpty ? '(untitled list)' : list.title,

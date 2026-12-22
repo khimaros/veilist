@@ -14,9 +14,34 @@ import 'package:veilist/data/local_list.dart';
 class FakeDht {
   final Map<String, _Rec> _recs = {};
   final _changes = StreamController<DocChange>.broadcast();
+  final Map<String, StreamController<PeerMessage>> _routes = {};
   int _seq = 0;
+  int _routeSeq = 0;
 
   Stream<DocChange> get changes => _changes.stream;
+
+  String registerRoute(StreamController<PeerMessage> inbox) {
+    final blob = 'fake-route-${_routeSeq++}';
+    _routes[blob] = inbox;
+    return blob;
+  }
+
+  void unregisterRoute(String blob) => _routes.remove(blob);
+
+  void writeRoute(String key, int index, String blob) {
+    final rec = _recs[key];
+    if (rec != null) rec.routes[index] = blob;
+  }
+
+  Map<int, String> readRoutes(String key) =>
+      Map.of(_recs[key]?.routes ?? const {});
+
+  bool deliverPeerMessage(String routeBlob, PeerMessage message) {
+    final inbox = _routes[routeBlob];
+    if (inbox == null || inbox.isClosed) return false;
+    inbox.add(message);
+    return true;
+  }
 
   CreatedRecord createRecord() {
     final key = 'VLD0:fake${_seq++}';
@@ -55,6 +80,7 @@ class _Rec {
   _Rec(this.memberCount);
   final int memberCount;
   final Map<int, String> docs = {};
+  final Map<int, String> routes = {};
 }
 
 /// a network view onto a [FakeDht] for one actor.
@@ -62,6 +88,8 @@ class FakeListNetwork implements ListNetwork {
   FakeListNetwork(this.dht);
 
   final FakeDht dht;
+  final _inbox = StreamController<PeerMessage>.broadcast();
+  String? _myRoute;
 
   final _ready = _Readiness();
 
@@ -116,6 +144,36 @@ class FakeListNetwork implements ListNetwork {
 
   @override
   Stream<DocChange> get changes => dht.changes;
+
+  @override
+  Stream<PeerMessage> get peerMessages => _inbox.stream;
+
+  @override
+  Future<String?> announceRoute(String recordKey, int memberIndex) async {
+    if (!isReady) return null;
+    final blob = _myRoute ??= dht.registerRoute(_inbox);
+    dht.writeRoute(recordKey, memberIndex, blob);
+    return blob;
+  }
+
+  @override
+  Future<Map<int, String>> readPeerRoutes(
+    String recordKey,
+    Iterable<int> memberIndices,
+  ) async {
+    if (!isReady) return const {};
+    final all = dht.readRoutes(recordKey);
+    return {
+      for (final i in memberIndices)
+        if (all.containsKey(i)) i: all[i]!,
+    };
+  }
+
+  @override
+  Future<bool> sendPeerMessage(String routeBlob, PeerMessage message) async {
+    if (!isReady) return false;
+    return dht.deliverPeerMessage(routeBlob, message);
+  }
 
   @override
   Future<bool> hasPendingWrites(String recordKey) async => false;
